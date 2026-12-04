@@ -1,4 +1,4 @@
--- DBSync4 patch
+-- DBSync4 5.0 patch
 --   from: test/fixtures/postgres/depends/old.sql (pg_dump version 18.6)
 --   to:   test/fixtures/postgres/depends/new.sql (pg_dump version 18.6)
 --

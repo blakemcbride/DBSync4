@@ -9,4 +9,7 @@ public interface Dialect {
 	DumpReader reader();
 
 	ScriptWriter writer();
+
+	/** How to get both dumps from the same version, for the warning when they differ. */
+	String sameVersionHint();
 }

@@ -46,11 +46,16 @@ public final class Main {
 	static int run(String[] args, PrintStream out, PrintStream err) {
 		String db = "postgres";
 		boolean transaction = true;
+		boolean privileges = false;
+		boolean owners = false;
 		List<String> files = new ArrayList<>();
 		for (int i = 0; i < args.length; i++) {
 			String a = args[i];
 			if (a.equals("-h") || a.equals("--help")) {
 				usage(out);
+				return 0;
+			} else if (a.equals("--version")) {
+				out.println("DBSync4 " + Version.VERSION);
 				return 0;
 			} else if (a.equals("--db")) {
 				if (++i == args.length)
@@ -60,6 +65,10 @@ public final class Main {
 				db = a.substring("--db=".length());
 			else if (a.equals("--no-transaction"))
 				transaction = false;
+			else if (a.equals("--privileges"))
+				privileges = true;
+			else if (a.equals("--owners"))
+				owners = true;
 			else if (a.startsWith("-") && a.length() > 1) {
 				err.println("dbsync4: unknown option " + a);
 				return usage(err);
@@ -77,7 +86,12 @@ public final class Main {
 			DumpReader reader = dialect.reader();
 			Dump oldDump = reader.read(Path.of(files.get(0)));
 			Dump newDump = reader.read(Path.of(files.get(1)));
-			dialect.writer().write(oldDump, newDump, Differ.diff(oldDump, newDump), new Options(transaction), out);
+			String warning = Dump.producerWarning(oldDump, newDump);
+			if (warning != null)
+				err.println("dbsync4: warning: " + warning + ".  Differences between the versions show up as"
+						+ " changes; " + dialect.sameVersionHint() + ".");
+			dialect.writer().write(oldDump, newDump, Differ.diff(oldDump, newDump),
+					new Options(transaction, privileges, owners), out);
 			out.flush();
 			return out.checkError() ? 1 : 0;
 		} catch (IOException e) {
@@ -91,14 +105,17 @@ public final class Main {
 
 	private static int usage(PrintStream s) {
 		s.println("Usage: java -jar DBSync4.jar [--db " + String.join("|", DIALECTS.keySet())
-				+ "] [--no-transaction] old-schema.sql new-schema.sql > patch.sql");
+				+ "] [options] old-schema.sql new-schema.sql > patch.sql");
 		s.println();
 		s.println("Compares two schema-only dumps (for PostgreSQL: pg_dump --schema-only, both made");
 		s.println("by the same pg_dump version) and writes a script that changes the old schema into");
 		s.println("the new one.");
 		s.println();
 		s.println("  --db NAME           the database the dumps come from (default: postgres)");
+		s.println("  --privileges        compare and change privileges (GRANT and REVOKE)");
+		s.println("  --owners            compare and change owners, and set the owners of new objects");
 		s.println("  --no-transaction    do not wrap the patch in BEGIN and COMMIT");
+		s.println("  --version           print the version and exit");
 		return 2;
 	}
 }

@@ -93,4 +93,10 @@ class PgDumpReaderTest {
 				"-- Data for Name: t; Type: TABLE DATA; Schema: public; Owner: x\nCOPY t FROM stdin;\n1\n\\.\n"))
 				.getMessage().contains("--schema-only"), "asks for a schema-only dump");
 	}
+
+	static void testTablespaceIsNotPartOfTheOwner() throws DumpException {
+		Dump d = PgDumpReader.read("x", "-- Name: t; Type: TABLE; Schema: public; Owner: bob; Tablespace: \n"
+				+ "CREATE TABLE t (a int);\n");
+		equal("bob", d.entries().get(0).owner());
+	}
 }

@@ -1,4 +1,4 @@
--- DBSync4 patch
+-- DBSync4 5.0 patch
 --   from: test/fixtures/postgres/booklion/old.sql
 --   to:   test/fixtures/postgres/booklion/new.sql
 --

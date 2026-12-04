@@ -34,7 +34,7 @@ import java.util.regex.Pattern;
 public final class PgDumpReader implements DumpReader {
 
 	private static final Pattern HEADER =
-			Pattern.compile("^-- Name: (.*); Type: (.*); Schema: (.*); Owner: (.*)$");
+			Pattern.compile("^-- Name: (.*); Type: (.*); Schema: (.*); Owner: (.*?)(?:; Tablespace: .*)?$");
 	private static final Pattern DATA_HEADER = Pattern.compile("(?m)^-- Data for Name: ");
 	private static final Pattern PRODUCER = Pattern.compile("^-- Dumped by (pg_dump version .*)$");
 
@@ -106,9 +106,13 @@ public final class PgDumpReader implements DumpReader {
 	/**
 	 * Gives an entry the name a current pg_dump would: older versions name
 	 * constraints, triggers, policies, rules and defaults without their table, so
-	 * the same name can occur on many tables.
+	 * the same name can occur on many tables.  Default privileges are named for
+	 * their kind of object only, so the role they belong to is added:
+	 * "DEFAULT PRIVILEGES FOR TABLES of alice".
 	 */
 	private static DumpEntry canonicalName(DumpEntry e) throws DumpException {
+		if (e.kind().equals("DEFAULT ACL") && !e.owner().isEmpty() && !e.owner().equals("-"))
+			return e.withName(e.name() + " of " + e.owner());
 		if (!TABLE_PART_KINDS.contains(e.kind()))
 			return e;
 		PgSql.QName table = PgSql.owningTable(e);

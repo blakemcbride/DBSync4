@@ -120,7 +120,7 @@ class PgScriptWriterTest {
 		String b = entry("VIEW", "v", "CREATE VIEW public.v AS SELECT 2;");
 		String p = patch(a, b);
 		check(p.contains("\nBEGIN;\n") && p.trim().endsWith("COMMIT;"), p);
-		String q = patch(a, b, new Options(false));
+		String q = patch(a, b, new Options(false, false, false));
 		check(!q.contains("BEGIN;") && !q.contains("COMMIT;"), q);
 		check(!patch(a, a).contains("BEGIN;"), "no transaction when nothing changes");
 	}
@@ -134,5 +134,81 @@ class PgScriptWriterTest {
 		check(p.contains("-- WARNING: this fails if existing rows have duplicate values."), p);
 		check(!p.contains("do not pass the check"), "NOT VALID does not check existing rows");
 		check(!patch("", table + unique).contains("WARNING"), "a new table has no rows");
+	}
+
+	private static final Options PRIVILEGES = new Options(true, true, false);
+	private static final Options OWNERS = new Options(true, false, true);
+
+	private static String acl(String target, String grants) {
+		return entry("ACL", target, grants);
+	}
+
+	static void testPrivilegesChangeOnlyWithTheOption() throws DumpException {
+		String table = entry("TABLE", "t", "CREATE TABLE public.t (\n    a integer\n);");
+		String a = table + acl("TABLE t", "GRANT SELECT ON TABLE public.t TO alice;");
+		String b = table + acl("TABLE t", "GRANT SELECT,INSERT ON TABLE public.t TO alice;");
+		String p = patch(a, b);
+		check(p.contains("-- NOTE: privileges (GRANT and REVOKE) differ and are not changed"), p);
+		check(!p.contains("GRANT SELECT,INSERT"), p);
+		String q = patch(a, b, PRIVILEGES);
+		check(q.contains("-- Change privileges on TABLE t in schema public\n"
+				+ "REVOKE SELECT ON TABLE public.t FROM alice;\nGRANT SELECT,INSERT ON TABLE public.t TO alice;"), q);
+		check(!q.contains("NOTE"), q);
+	}
+
+	static void testUndoingGrants() throws DumpException {
+		String f = entry("FUNCTION", "f()", "CREATE FUNCTION public.f() RETURNS integer\n    LANGUAGE sql\n    AS $$SELECT 1$$;");
+		String p = patch(f + acl("FUNCTION f()", "REVOKE ALL ON FUNCTION public.f() FROM PUBLIC;\n"
+				+ "GRANT ALL ON FUNCTION public.f() TO alice, \"Bob\" WITH GRANT OPTION;"), f, PRIVILEGES);
+		check(p.contains("-- Reset privileges on FUNCTION f() in schema public\n"
+				+ "REVOKE ALL ON FUNCTION public.f() FROM alice, \"Bob\";\n"
+				+ "GRANT ALL ON FUNCTION public.f() TO PUBLIC;"), p);
+		String d = "--\n-- Name: DEFAULT PRIVILEGES FOR TABLES; Type: DEFAULT ACL; Schema: public; Owner: alice\n--\n\n"
+				+ "ALTER DEFAULT PRIVILEGES FOR ROLE alice IN SCHEMA public GRANT SELECT ON TABLES TO bob;\n\n";
+		String q = patch(d, "", PRIVILEGES);
+		check(q.contains("-- Reset DEFAULT PRIVILEGES FOR TABLES of alice in schema public\n"
+				+ "ALTER DEFAULT PRIVILEGES FOR ROLE alice IN SCHEMA public REVOKE SELECT ON TABLES FROM bob;"), q);
+		String r = patch(f + acl("FUNCTION f()", "SET SESSION AUTHORIZATION alice;\n"
+				+ "GRANT ALL ON FUNCTION public.f() TO bob;\nRESET SESSION AUTHORIZATION;"), f, PRIVILEGES);
+		check(r.contains("-- MANUAL: privileges on FUNCTION f() in schema public changed, and DBSync4 cannot undo"), r);
+	}
+
+	static void testPrivilegesOfARemovedObjectGoWithIt() throws DumpException {
+		String table = entry("TABLE", "t", "CREATE TABLE public.t (\n    a integer\n);");
+		String p = patch(table + acl("TABLE t", "GRANT SELECT ON TABLE public.t TO alice;"), "", PRIVILEGES);
+		check(!p.contains("REVOKE"), p);
+	}
+
+	private static String owned(String owner) {
+		return "--\n-- Name: t; Type: TABLE; Schema: public; Owner: " + owner + "\n--\n\n"
+				+ "CREATE TABLE public.t (\n    a integer\n);\n\nALTER TABLE public.t OWNER TO " + owner + ";\n\n";
+	}
+
+	static void testOwnersChangeOnlyWithTheOption() throws DumpException {
+		String p = patch(owned("alice"), owned("bob"));
+		check(p.contains("-- NOTE: owners are not changed"), p);
+		check(!p.contains("OWNER TO bob"), p);
+		String q = patch(owned("alice"), owned("bob"), OWNERS);
+		check(q.contains("-- Change the owner of TABLE public.t\nALTER TABLE public.t OWNER TO bob;"), q);
+		check(!q.contains("NOTE"), q);
+		String r = patch("", owned("bob"), OWNERS);
+		check(r.contains("    a integer\n);\nALTER TABLE public.t OWNER TO bob;"), r);
+	}
+
+	static void testNoOwnerNoteWhenNewObjectsHaveTheUsualOwner() throws DumpException {
+		String other = "--\n-- Name: u; Type: TABLE; Schema: public; Owner: alice\n--\n\n"
+				+ "CREATE TABLE public.u (\n    a integer\n);\n\nALTER TABLE public.u OWNER TO alice;\n\n";
+		check(!patch(other, other + owned("alice")).contains("NOTE"), "the one owner of the old schema");
+		check(patch(other, other + owned("bob")).contains("NOTE: owners"), "another owner");
+	}
+
+	static void testVersionWarning() throws DumpException {
+		String a = "--\n-- Dumped by pg_dump version 16.4\n--\n\n";
+		String b = "--\n-- Dumped by pg_dump version 18.6\n--\n\n";
+		String v = entry("VIEW", "v", "CREATE VIEW public.v AS SELECT 1;");
+		check(patch(a + v, b + v).contains("-- WARNING: the old dump was made by pg_dump version 16.4 and the new one"
+				+ " by pg_dump version 18.6."), "different versions");
+		check(patch(v, b + v).contains("-- WARNING: the old dump does not say"), "one version");
+		check(!patch(b + v, b + v).contains("WARNING"), "same version");
 	}
 }

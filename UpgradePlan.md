@@ -296,11 +296,17 @@ Each milestone builds and works.
      - enum values that the same patch uses.
      
      All seven cases pass the round trip; there are 44 unit tests.
-5. **Finish.**
-   - Add the pg_dump version check and `redump.sh`.
-   - Add `--privileges` and `--owners`.
-   - Rewrite README.md and CLAUDE.md.
-   - Remove the unused `src/META-INF/MANIFEST.MF`.
+5. **Finish. (Done 2026-12-03.)**
+   - **Version check:** when the two dumps' `-- Dumped by pg_dump version` lines differ, or only one dump has one, DBSync4 warns on stderr and in the patch header, and points to `redump.sh`.
+   - **`redump.sh`** starts a throwaway cluster, creates the roles the dump names, loads the dump and writes `pg_dump --schema-only` of it; extra arguments go to pg_dump. Re-dumping `booklion/old.sql` gives exactly `booklion-pg18/old.sql`.
+   - **`--privileges`:** a changed ACL or DEFAULT ACL entry is undone statement by statement, last first (GRANT becomes REVOKE and the other way round), and then the new statements are applied. Forms that cannot be undone, such as `SET SESSION AUTHORIZATION`, are MANUAL. Default privileges are changed right after the schemas are created, so the objects the patch creates get the new defaults. Privileges of a removed object go with it; a re-created object gets the new dump's grants instead of the old ones. Default privileges are named with their role, because pg_dump names them only by kind.
+   - **`--owners`:** new and re-created objects get their owner right after they are created, and objects whose owner changed get `ALTER ... OWNER TO`.
+   - Without the options, the header has a NOTE when privileges differ, or when owners differ or a new object's owner is not the one role that owns the old schema.
+   - **New fixture `privileges`** (run with both options, from its `options` file; its `roles.sql` creates the roles first) covers table, column, sequence, function, type and schema privileges, default privileges for two roles, a re-created view, a removed table, new objects and changed owners.
+   - The 9.x header form `Owner: x; Tablespace: ` is read correctly.
+   - Removed `src/META-INF/MANIFEST.MF`; `MANIFEST.MF` keeps only the Main-Class.
+
+     All eight cases pass the round trip, and the seven older ones also pass with `--privileges --owners`; there are 51 unit tests.
 
 ## 6. Known limits (stated in the README, not solved)
 
@@ -311,6 +317,8 @@ Each milestone builds and works.
   - changing a table's partitioning
   - re-filling a materialized view after it is re-created
 - **Comparing dumps from different pg_dump versions** is only supported through `redump.sh`.
+- **Roles** are not created or dropped; `--privileges` and `--owners` need them to exist.
+- **Privileges and an owner change on the same object:** the old grants are undone after the owner changes, so grants that name the old owner may come out wrong.
 - **Translating between databases** (for example a PostgreSQL schema to SQL Server) is not supported. The old single-file `-om`/`-oo` modes did this. It would need a shared type and expression model, which would be a separate feature.
 
 ## 7. Questions for you

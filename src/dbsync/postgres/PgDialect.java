@@ -21,4 +21,9 @@ public final class PgDialect implements Dialect {
 	public ScriptWriter writer() {
 		return new PgScriptWriter();
 	}
+
+	@Override
+	public String sameVersionHint() {
+		return "run redump.sh on the older dump to dump it again with the current pg_dump";
+	}
 }

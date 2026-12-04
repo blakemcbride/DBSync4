@@ -11,6 +11,7 @@ import dbsync.ScriptWriter;
 import dbsync.Sql;
 import dbsync.TableDiff;
 import dbsync.TableDiff.ColumnChange;
+import dbsync.Version;
 import dbsync.postgres.PgLexer.Token;
 import dbsync.postgres.PgSql.QName;
 
@@ -54,16 +55,17 @@ import java.util.Set;
  *
  * <p>Objects that belong to a removed table (its indexes, constraints, triggers,
  * owned sequences and so on) are not dropped separately; they go with the table.
- * Comments go with their object.  Privileges (ACL entries) and owners are not
- * changed, except that an object that is re-created gets the old dump's grants
- * back.  Changes the writer cannot make are written as MANUAL comments.
+ * Comments go with their object.  Privileges and owners are changed only with
+ * --privileges and --owners; without --privileges, an object that is re-created
+ * gets the old dump's grants back.  Changes the writer cannot make are written as
+ * MANUAL comments.
  */
 public final class PgScriptWriter implements ScriptWriter {
 
 	@Override
 	public void write(Dump oldDump, Dump newDump, List<Change> changes, Options options, PrintStream out) {
 		try {
-			new Plan(oldDump, newDump, changes).write(options, out);
+			new Plan(oldDump, newDump, changes, options).write(options, out);
 		} catch (DumpException e) {
 			// The statements were already read once by PgDumpReader, so reading them again cannot fail.
 			throw new IllegalStateException(e);
@@ -99,6 +101,8 @@ public final class PgScriptWriter implements ScriptWriter {
 	private static final Set<String> DESTRUCTIVE_KINDS = Set.of("TABLE", "FOREIGN TABLE", "SEQUENCE", "TYPE",
 			"DOMAIN", "FUNCTION", "PROCEDURE", "AGGREGATE", "SCHEMA", "EXTENSION");
 	private static final Set<String> ATTACHMENT_KINDS = Set.of("COMMENT", "SECURITY LABEL", "ACL");
+	/** Kinds that hold privileges: GRANT and REVOKE statements, changed only with --privileges. */
+	private static final Set<String> PRIVILEGE_KINDS = Set.of("ACL", "DEFAULT ACL");
 	/** Kinds whose pg_dump name is "table name". */
 	private static final Set<String> TABLE_PART_KINDS = Set.of("CONSTRAINT", "FK CONSTRAINT", "CHECK CONSTRAINT",
 			"TRIGGER", "POLICY", "RULE", "DEFAULT");
@@ -126,6 +130,7 @@ public final class PgScriptWriter implements ScriptWriter {
 		private final Dump oldDump;
 		private final Dump newDump;
 		private final List<Change> changes;
+		private final Options options;
 		private final Map<String, DumpEntry> oldByKey;
 		private final Map<String, DumpEntry> newByKey;
 		private final Set<String> removedKeys = new HashSet<>();
@@ -135,6 +140,16 @@ public final class PgScriptWriter implements ScriptWriter {
 		private final Map<QName, QName> sequenceOwners = new HashMap<>();
 		private final Map<Change, Mode> modes = new IdentityHashMap<>();
 		private final Set<String> handledAttachments = new HashSet<>();
+		/** Keys of attachments of objects that are dropped; they go with their object. */
+		private final Set<String> droppedAttachments = new HashSet<>();
+		/** Keys of new entries whose owner statements are already written. */
+		private final Set<String> ownersWritten = new HashSet<>();
+		/** True if privileges differ but are not changed, because --privileges was not given. */
+		private boolean privilegesSkipped;
+		/** True if owners differ or new objects have owners, but --owners was not given. */
+		private boolean ownersSkipped;
+		/** Keys of objects that are dropped and created again, and so lose their owner. */
+		private final Set<String> recreatedKeys = new HashSet<>();
 		/** Partitions attached to the same parent in both dumps, mapped to that parent. */
 		private final Map<QName, QName> partitionParents = new HashMap<>();
 		private final Map<QName, TableDiff> tableDiffs = new HashMap<>();
@@ -146,10 +161,11 @@ public final class PgScriptWriter implements ScriptWriter {
 		private final Set<String> consumed = new HashSet<>();
 		private final List<Action> actions = new ArrayList<>();
 
-		Plan(Dump oldDump, Dump newDump, List<Change> changes) throws DumpException {
+		Plan(Dump oldDump, Dump newDump, List<Change> changes, Options options) throws DumpException {
 			this.oldDump = oldDump;
 			this.newDump = newDump;
 			this.changes = changes;
+			this.options = options;
 			oldByKey = Differ.index(oldDump.entries());
 			newByKey = Differ.index(newDump.entries());
 
@@ -194,9 +210,11 @@ public final class PgScriptWriter implements ScriptWriter {
 			// Comments and grants that go with an object that is dropped or re-created
 			// are handled with that object, not on their own.
 			for (Change c : changes) {
-				if (c.type() == Change.Type.DROP)
+				if (c.type() == Change.Type.DROP) {
 					markAttachments(c.oldEntry(), oldDump);
-				else if (modes.get(c) == Mode.RECREATE) {
+					for (DumpEntry a : attachments(c.oldEntry(), oldDump))
+						droppedAttachments.add(a.key());
+				} else if (modes.get(c) == Mode.RECREATE) {
 					markAttachments(c.oldEntry(), oldDump);
 					markAttachments(c.newEntry(), newDump);
 				}
@@ -212,8 +230,17 @@ public final class PgScriptWriter implements ScriptWriter {
 
 			for (Change c : changes) {
 				DumpEntry e = c.entry();
-				if (e.kind().equals("ACL") || consumed.contains(e.key()))
+				if (consumed.contains(e.key()))
 					continue;
+				if (PRIVILEGE_KINDS.contains(e.kind())) {
+					if (droppedAttachments.contains(e.key()))
+						continue;
+					if (!options.privileges())
+						privilegesSkipped = true;
+					else if (!handledAttachments.contains(e.key()))
+						changePrivileges(c.oldEntry(), c.newEntry());
+					continue;
+				}
 				if (ATTACHMENT_KINDS.contains(e.kind()) && handledAttachments.contains(e.key()))
 					continue;
 				// Created by the CREATE TABLE of its parent.
@@ -241,6 +268,142 @@ public final class PgScriptWriter implements ScriptWriter {
 			for (DumpEntry[] pair : users)
 				recreate(pair[0], pair[1], "re-created below because something it uses is dropped or changed", false);
 			resetDefaultsUsingRoutines();
+			changeOwners();
+		}
+
+		/**
+		 * Undoes the old privileges, last statement first, and applies the new
+		 * ones.  pg_dump writes privileges as GRANT and REVOKE statements relative
+		 * to the object's default privileges, so undoing them restores the default.
+		 */
+		private void changePrivileges(DumpEntry o, DumpEntry n) throws DumpException {
+			DumpEntry e = n != null ? n : o;
+			int position = e.kind().equals("DEFAULT ACL") ? defaultPrivilegesPosition() : e.position();
+			List<String> sql = new ArrayList<>();
+			if (o != null)
+				for (int i = o.statements().size() - 1; i >= 0; i--) {
+					String undo = undoGrant(o.statements().get(i));
+					if (undo == null) {
+						add(Phase.CREATE, position, "-- MANUAL: " + label(e)
+								+ " changed, and DBSync4 cannot undo the old ones.\n" + commented("Old privileges", o)
+								+ (n == null ? "" : "\n" + commented("New privileges", n)));
+						return;
+					}
+					sql.add(undo);
+				}
+			if (n != null)
+				sql.addAll(n.statements());
+			String verb = o == null ? "Set" : n == null ? "Reset" : "Change";
+			add(Phase.CREATE, position, "-- " + verb + " " + label(e) + "\n" + String.join("\n", sql));
+		}
+
+		/**
+		 * Where default privileges are changed: right after the new schemas are
+		 * created, before anything else, so that the objects the patch creates get
+		 * the new defaults, as they did when they were made.  pg_dump puts schemas
+		 * first and default privileges last.
+		 */
+		private int defaultPrivilegesPosition() {
+			int position = -1;
+			for (DumpEntry n : newDump.entries())
+				if (n.kind().equals("SCHEMA"))
+					position = Math.max(position, n.position());
+			return position;
+		}
+
+		/**
+		 * The statement that undoes a GRANT or REVOKE (also inside ALTER DEFAULT
+		 * PRIVILEGES), or null if the statement has another form.
+		 */
+		private static String undoGrant(String st) throws DumpException {
+			List<Token> t = PgLexer.tokens(st);
+			int end = t.size();
+			if (end > 0 && t.get(end - 1).isPunct(";"))
+				end--;
+			int g = 0;
+			if (end > 0 && t.get(0).is("ALTER"))
+				while (g < end && !t.get(g).is("GRANT") && !t.get(g).is("REVOKE"))
+					g++;
+			if (g >= end || !(t.get(g).is("GRANT") || t.get(g).is("REVOKE")))
+				return null;
+			boolean grant = t.get(g).is("GRANT");
+			if (!grant && g + 1 < end && t.get(g + 1).is("GRANT"))
+				return null; // REVOKE GRANT OPTION FOR
+			int on = topLevelWord(t, g + 1, end, "ON");
+			int to = on < 0 ? -1 : topLevelWord(t, on + 1, end, grant ? "TO" : "FROM");
+			if (to < 0 || to + 1 >= end)
+				return null;
+			int granteesEnd = end;
+			String grantedBy = "";
+			for (int k = to + 1; k < end; k++) {
+				if (t.get(k).is("WITH") || t.get(k).is("CASCADE") || t.get(k).is("RESTRICT")
+						|| t.get(k).is("GRANTED"))
+					granteesEnd = Math.min(granteesEnd, k);
+				if (t.get(k).is("GRANTED") && k + 2 < end && t.get(k + 1).is("BY"))
+					grantedBy = " " + st.substring(t.get(k).start(), t.get(k + 2).end());
+			}
+			if (granteesEnd <= to + 1)
+				return null;
+			return st.substring(0, t.get(g).start()) + (grant ? "REVOKE " : "GRANT ")
+					+ st.substring(t.get(g + 1).start(), t.get(to - 1).end()) + (grant ? " FROM " : " TO ")
+					+ st.substring(t.get(to + 1).start(), t.get(granteesEnd - 1).end()) + grantedBy + ";";
+		}
+
+		/** The index of the first occurrence of the word outside parentheses in [from, to), or -1. */
+		private static int topLevelWord(List<Token> t, int from, int to, String word) {
+			int depth = 0;
+			for (int k = from; k < to; k++) {
+				if (t.get(k).isPunct("("))
+					depth++;
+				else if (t.get(k).isPunct(")"))
+					depth--;
+				else if (depth == 0 && t.get(k).is(word))
+					return k;
+			}
+			return -1;
+		}
+
+		/**
+		 * With --owners, sets the owner of every object whose owner changed, and
+		 * of new objects not already given one.  Without it, notes whether that
+		 * was needed: when an owner changed, or a new object has an owner other
+		 * than the one role that owns the old schema (who presumably applies the
+		 * patch).
+		 */
+		private void changeOwners() throws DumpException {
+			Set<String> oldOwners = new HashSet<>();
+			for (DumpEntry o : oldDump.entries())
+				if (!o.ownerStatements().isEmpty())
+					oldOwners.add(o.owner());
+			for (Map.Entry<String, DumpEntry> e : newByKey.entrySet()) {
+				DumpEntry n = e.getValue();
+				DumpEntry o = recreatedKeys.contains(n.key()) ? null : oldByKey.get(e.getKey());
+				if (n.ownerStatements().isEmpty() || ownersWritten.contains(n.key())
+						|| (o != null && normalized(o.ownerStatements()).equals(normalized(n.ownerStatements()))))
+					continue;
+				if (!options.owners()) {
+					if (o != null || oldOwners.size() != 1 || !oldOwners.contains(n.owner()))
+						ownersSkipped = true;
+					continue;
+				}
+				add(Phase.CREATE, n.position(), "-- Change the owner of " + label(n) + "\n"
+						+ String.join("\n", n.ownerStatements()));
+			}
+		}
+
+		private static String normalized(List<String> statements) throws DumpException {
+			StringBuilder sb = new StringBuilder();
+			for (String st : statements)
+				sb.append(PgSql.normalize(st)).append('\n');
+			return sb.toString();
+		}
+
+		/** With --owners, the entry's owner statements to write after it is created; otherwise "". */
+		private String ownerSql(DumpEntry n) {
+			if (!options.owners() || n.ownerStatements().isEmpty())
+				return "";
+			ownersWritten.add(n.key());
+			return "\n" + String.join("\n", n.ownerStatements());
 		}
 
 		/**
@@ -832,7 +995,7 @@ public final class PgScriptWriter implements ScriptWriter {
 		private void create(DumpEntry n) throws DumpException {
 			String warning = dataWarning(n);
 			add(Phase.CREATE, n.position(), "-- Add " + label(n) + "\n" + (warning == null ? "" : warning + "\n")
-					+ String.join("\n", n.statements()));
+					+ String.join("\n", n.statements()) + ownerSql(n));
 		}
 
 		/**
@@ -912,13 +1075,17 @@ public final class PgScriptWriter implements ScriptWriter {
 			String warning = checkData ? dataWarning(n) : null;
 			if (warning != null)
 				text.append('\n').append(warning);
-			text.append('\n').append(String.join("\n", n.statements()));
+			text.append('\n').append(String.join("\n", n.statements())).append(ownerSql(n));
+			recreatedKeys.add(n.key());
+			// Dropping the object dropped its grants: give it the new ones with
+			// --privileges, otherwise the old ones, so that privileges stay as they were.
 			for (DumpEntry a : attachments(n, newDump))
-				if (!a.kind().equals("ACL"))
+				if (!a.kind().equals("ACL") || options.privileges())
 					text.append('\n').append(String.join("\n", a.statements()));
-			for (DumpEntry a : attachments(o, oldDump))
-				if (a.kind().equals("ACL"))
-					text.append('\n').append(String.join("\n", a.statements()));
+			if (!options.privileges())
+				for (DumpEntry a : attachments(o, oldDump))
+					if (a.kind().equals("ACL"))
+						text.append('\n').append(String.join("\n", a.statements()));
 			add(Phase.CREATE, n.position(), text.toString());
 		}
 
@@ -1007,7 +1174,7 @@ public final class PgScriptWriter implements ScriptWriter {
 			if (extra != null)
 				for (DumpEntry s : extra.before())
 					sb.append("-- Add ").append(label(s)).append(", which the new column ").append(col)
-							.append(" uses\n").append(String.join("\n", s.statements())).append('\n');
+							.append(" uses\n").append(String.join("\n", s.statements())).append(ownerSql(s)).append('\n');
 			// A renamed column keeps its definition.
 			List<String> renamed = new ArrayList<>();
 			for (ColumnDef x : d.dropped())
@@ -1139,9 +1306,19 @@ public final class PgScriptWriter implements ScriptWriter {
 		}
 
 		void write(Options options, PrintStream out) {
-			out.println("-- DBSync4 patch");
+			out.println("-- DBSync4 " + Version.VERSION + " patch");
 			out.println("--   from: " + describe(oldDump));
 			out.println("--   to:   " + describe(newDump));
+			String warning = Dump.producerWarning(oldDump, newDump);
+			if (warning != null)
+				out.println("-- WARNING: " + warning + ".\n--   Differences between the versions show up as changes;"
+						+ " run redump.sh on the older\n--   dump to dump it again with the current pg_dump.");
+			if (privilegesSkipped)
+				out.println("-- NOTE: privileges (GRANT and REVOKE) differ and are not changed;"
+						+ " use --privileges to change them.");
+			if (ownersSkipped)
+				out.println("-- NOTE: owners are not changed, and new objects belong to the user who applies"
+						+ " the patch;\n--   use --owners to set them.");
 			if (actions.isEmpty()) {
 				out.println();
 				out.println("-- The schemas are the same.");
@@ -1190,6 +1367,11 @@ public final class PgScriptWriter implements ScriptWriter {
 		private static String label(DumpEntry e) throws DumpException {
 			String kind = e.kind();
 			String name = e.name();
+			String where = e.schemaless() ? "" : " in schema " + e.schema();
+			if (kind.equals("ACL"))
+				return "privileges on " + name + where;
+			if (kind.equals("DEFAULT ACL"))
+				return name + where;
 			if (ATTACHMENT_KINDS.contains(kind))
 				return kind + " on " + name + (e.schemaless() ? "" : " in schema " + e.schema());
 			String table = tablePart(e);

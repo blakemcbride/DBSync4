@@ -8,6 +8,8 @@
 #   objects         objects/setup.sql, dumped before and after objects/changes.sql
 #   tables          tables/setup.sql, dumped before and after tables/changes.sql
 #   depends         depends/setup.sql, dumped before and after depends/changes.sql
+#   privileges      privileges/setup.sql, dumped before and after
+#                   privileges/changes.sql, after privileges/roles.sql
 #
 # The booklion case itself is never regenerated: it holds real pg_dump 9.x files.
 #
@@ -61,5 +63,11 @@ pg_load dp $FIX/depends/setup.sql || die "depends/setup.sql failed"
 dump dp $FIX/depends/old.sql
 pg_run dp $FIX/depends/changes.sql || die "depends/changes.sql failed"
 dump dp $FIX/depends/new.sql
+
+pg_run postgres $FIX/privileges/roles.sql || die "privileges/roles.sql failed"
+pg_load pv $FIX/privileges/setup.sql || die "privileges/setup.sql failed"
+dump pv $FIX/privileges/old.sql
+pg_run pv $FIX/privileges/changes.sql || die "privileges/changes.sql failed"
+dump pv $FIX/privileges/new.sql
 
 echo "Fixtures regenerated with $(pg_dump --version)."

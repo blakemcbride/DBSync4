@@ -6,13 +6,14 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 DBSync4 reads two PostgreSQL schema dumps (`pg_dump --schema-only`), an old one and a new one, and prints a SQL script that changes the old schema into the new one. It is plain Java 17 with no dependencies and no build tool.
 
-The tool is being rebuilt by following `UpgradePlan.md`. Read the plan before changing the design. Milestones 1–4 are done; milestone 5 (pg_dump version check, `redump.sh`, `--privileges`, `--owners`) is next.
+It was rebuilt by following `UpgradePlan.md`, whose five milestones are all done. The plan explains the design and lists the known limits and the open questions.
 
 ## Build, run, test
 
 ```sh
 ./build.sh                                        # wipes build/, compiles src/ (--release 17), makes build/DBSync4.jar
-java -jar build/DBSync4.jar old.sql new.sql > patch.sql   # options: --db postgres (default), --no-transaction
+java -jar build/DBSync4.jar old.sql new.sql > patch.sql   # options: --privileges, --owners, --no-transaction, --db postgres, --version
+./redump.sh old.sql [pg_dump option ...] > out.sql   # dump an old dump again with the installed pg_dump
 ./test.sh [case ...]                              # unit tests, then compare output with each case's expected files
 ./test.sh --update [case ...]                     # record the current output as expected
 ./roundtrip.sh [case ...]                         # check that the patch really produces the new schema
@@ -25,7 +26,8 @@ test/make-fixtures.sh                             # rebuild the fixtures that pg
   - loads `old.sql` into a throwaway cluster;
   - applies the patch, stopping at the first error;
   - dumps the result and compares it with a dump of `new.sql`, ignoring column order.
-- **Round-trip status:** all seven cases pass.
+- **Round-trip status:** all eight cases pass.
+- **Case files:** a case's `options` file holds DBSync4 arguments (test.sh and roundtrip.sh pass them), and its `roles.sql` creates the cluster roles its dumps use, before they are loaded.
 - **Requirements:** `initdb`, `pg_ctl`, `psql` and `pg_dump` must be on PATH, or `PG_BIN` must point to their directory.
   - The cluster (`test/lib.sh`) uses only a Unix socket in a temporary directory, with no TCP, and is deleted on exit.
   - Set `TMPDIR` to choose where that directory goes.
@@ -43,6 +45,7 @@ Each case in `test/fixtures/postgres/<case>/` has `old.sql`, `new.sql`, `expecte
   - `objects`, which covers every kind of object except changes to table columns
   - `tables`, which covers changes to table columns
   - `depends`, which covers objects that must be re-created because something they use changes, and enum values
+  - `privileges`, which covers `--privileges` and `--owners` (it has `options` and `roles.sql`)
 
   Edit the source `.sql` files, not the generated dumps. Then run `test/make-fixtures.sh` and `./test.sh --update`.
 - Dumps are made with `--restrict-key=dbsync`, so the same schema always gives the same file.
@@ -51,7 +54,9 @@ Each case in `test/fixtures/postgres/<case>/` has `old.sql`, `new.sql`, `expecte
 
 **Shared code in `dbsync/`** knows no SQL dialect:
 
-- **`Options`:** choices from the command line, passed to the writer.
+- **`Version.VERSION`:** the release number, shown by `--version` and in every patch header. Changing it changes every expected file, so run `./test.sh --update` afterwards.
+- **`Options`:** choices from the command line (`transaction`, `privileges`, `owners`), passed to the writer.
+- **`Dump`:** the settings, the entries and the `producer` (the `-- Dumped by` version). `Main` warns on stderr when the two producers differ (`Dump.producerWarning`).
 - **`Dialect`:** one per database. It provides a `DumpReader` and a `ScriptWriter`; `Main` registers them and picks one with `--db`.
 - **`DumpReader`:** turns a file into a `Dump`, made of the settings and the `DumpEntry` list.
   - Each `DumpEntry` holds the kind, schema, name, the verbatim statements, the owner statements (kept apart), the `normalized` text and the position in the dump.
@@ -68,7 +73,7 @@ Each case in `test/fixtures/postgres/<case>/` has `old.sql`, `new.sql`, `expecte
   - Collects `SET` and `set_config` statements as settings, and keeps `ALTER ... OWNER TO` statements apart.
   - Builds the normalized text by joining the tokens with single spaces.
   - Parses each table with `PgTableParser`. Every CHECK constraint inside a `CREATE TABLE` becomes a CHECK CONSTRAINT entry of its own, right after the table, with the table as its `parent`.
-  - Renames constraints, triggers, policies, rules and defaults from pre-11 dumps to the current `"table name"`.
+  - Renames constraints, triggers, policies, rules and defaults from pre-11 dumps to the current `"table name"`, and names DEFAULT ACL entries `"DEFAULT PRIVILEGES FOR TABLES of role"`, because pg_dump's tag leaves out the role.
   - Rejects dumps that contain data or have no headers.
 - **`PgTableParser`:** reads pg_dump's `CREATE TABLE` into columns (type, collation, default, not-null, generated, other), table options and extra statements. It returns null for typed tables, `PARTITION OF` and foreign tables.
 - **`PgSql`:** quotes identifiers, and reads names out of statements: the table an object belongs to, the table a foreign key references, constraint and column names, and a function's RETURNS clause.
@@ -95,7 +100,9 @@ Each case in `test/fixtures/postgres/<case>/` has `old.sql`, `new.sql`, `expecte
   - **Foreign keys** that did not change are dropped and created again only when a key they reference (a PK, a UNIQUE constraint or a unique index) is.
   - **Objects that use what changes** (`usersToRecreate`): unchanged views, matviews, rules, policies, triggers, indexes, defaults and CHECKs that use a dropped or re-created table, view or routine, or a column whose type changes, are dropped and created again, transitively through views. Use is judged by identifier names, so false positives are possible and harmless.
   - **WARNINGs** mark statements that check existing rows: new constraints and unique indexes on existing tables, NOT NULL, and type changes.
-  - **ACLs and owners** are not managed. An object that is re-created gets the old dump's GRANTs back.
+  - **Privileges** (ACL and DEFAULT ACL entries) change only with `--privileges`: the old statements are undone, last first (`undoGrant`), then the new ones run. Default privileges change right after the schemas are created, so new objects get the new defaults. Without the option, a re-created object gets the old dump's GRANTs back.
+  - **Owners** change only with `--owners`: new and re-created objects get their owner statements, and changed owners get `ALTER ... OWNER TO` (`changeOwners`).
+  - **Header:** a WARNING when the pg_dump versions differ, and NOTEs when privileges or owners differ but their option was not given.
 
 ## Gotchas
 

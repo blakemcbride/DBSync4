@@ -5,6 +5,8 @@
 #   expected.sql   what DBSync4 writes to stdout
 #   expected.err   what it writes to stderr, followed by "exit=<code>"
 #
+# A case may also have an "options" file, whose words are passed to DBSync4.
+#
 # The expected files record the tool's current behavior, right or wrong, so a
 # failure here means the output changed.  Whether a patch is correct is checked
 # by ./roundtrip.sh.
@@ -66,7 +68,8 @@ for c in $cases; do
 		continue
 	fi
 	mkdir -p "$o"
-	timeout 120 java -jar build/DBSync4.jar "$d/old.sql" "$d/new.sql" \
+	# shellcheck disable=SC2046
+	timeout 120 java -jar build/DBSync4.jar $(cat "$d/options" 2>/dev/null) "$d/old.sql" "$d/new.sql" \
 		>"$o/actual.sql" 2>"$o/actual.err"
 	echo "exit=$?" >>"$o/actual.err"
 

@@ -7,6 +7,9 @@
 #   3. applies DBSync4's patch to the old database, stopping at the first error;
 #   4. dumps both databases and compares the dumps.
 #
+# A case's "options" file holds words to pass to DBSync4, and its roles.sql, run
+# before the dumps are loaded, creates the roles they use.
+#
 # A case passes when the dumps match.  The order of columns inside CREATE TABLE
 # is ignored, because a patch can only add columns at the end.
 #
@@ -68,13 +71,19 @@ for c in $cases; do
 	mkdir -p "$o"
 	rm -f "${o:?}"/*
 
-	if ! timeout 120 java -jar build/DBSync4.jar "$d/old.sql" "$d/new.sql" \
+	# shellcheck disable=SC2046
+	if ! timeout 120 java -jar build/DBSync4.jar $(cat "$d/options" 2>/dev/null) "$d/old.sql" "$d/new.sql" \
 			>"$o/patch.sql" 2>"$o/patch.err"; then
 		echo "FAIL $c: DBSync4 failed (see $o/patch.err)"
 		fail=$((fail + 1))
 		continue
 	fi
-	if ! pg_load "old$n" "$d/old.sql" 2>"$o/setup.err" ||
+	if [ -f "$d/roles.sql" ] && ! pg_run postgres "$d/roles.sql" 2>"$o/setup.err"; then
+		echo "ERROR $c: roles.sql failed (see $o/setup.err)"
+		fail=$((fail + 1))
+		continue
+	fi
+	if ! pg_load "old$n" "$d/old.sql" 2>>"$o/setup.err" ||
 			! pg_load "new$n" "$d/new.sql" 2>>"$o/setup.err"; then
 		echo "ERROR $c: fixture does not load (see $o/setup.err)"
 		fail=$((fail + 1))
