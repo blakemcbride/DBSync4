@@ -26,14 +26,20 @@ Run ```build.sh``` to build (Java 17 or later).  Make both dumps with `pg_dump -
 using the same pg_dump version, then:
 
 ```
-java -jar build/DBSync4.jar old-schema.sql new-schema.sql > patch.sql
+java -jar build/DBSync4.jar [--no-transaction] old-schema.sql new-schema.sql > patch.sql
+psql -v ON_ERROR_STOP=1 -d mydb -f patch.sql
 ```
 
-The script it generates has three sections:
+The script it generates has these sections:
 
-1. Drop objects that were removed, or that must be dropped and created again
-2. Create new objects and change existing ones
-3. DESTRUCTIVE: drop removed columns, tables, sequences, functions, types, schemas and extensions
+1. New enum values, which run first, outside the transaction
+2. Drop objects that were removed, or that must be dropped and created again
+3. Create new objects and change existing ones
+4. DESTRUCTIVE: drop removed columns, tables, sequences, functions, types, schemas and extensions
+
+Sections 2 to 4 are wrapped in `BEGIN` and `COMMIT`, so the patch is applied completely or not at
+all; `--no-transaction` leaves them out.  Views, triggers, policies and similar objects that use
+something that changes are dropped and created again around the change.
 
 New objects are created with the new dump's own SQL, so any kind of object pg_dump writes is
 handled.  Existing tables are changed column by column with `ALTER TABLE`.  Indexes and foreign keys

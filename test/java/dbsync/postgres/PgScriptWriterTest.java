@@ -7,6 +7,7 @@ import dbsync.Differ;
 import dbsync.Dump;
 import dbsync.DumpEntry;
 import dbsync.DumpException;
+import dbsync.Options;
 
 import java.io.ByteArrayOutputStream;
 import java.io.PrintStream;
@@ -20,11 +21,20 @@ class PgScriptWriterTest {
 	}
 
 	private static String patch(String oldText, String newText) throws DumpException {
+		return patch(oldText, newText, Options.DEFAULTS);
+	}
+
+	private static String patch(String oldText, String newText, Options options) throws DumpException {
 		Dump o = PgDumpReader.read("old", oldText);
 		Dump n = PgDumpReader.read("new", newText);
 		ByteArrayOutputStream bytes = new ByteArrayOutputStream();
-		new PgScriptWriter().write(o, n, Differ.diff(o, n), new PrintStream(bytes, true, StandardCharsets.ISO_8859_1));
+		new PgScriptWriter().write(o, n, Differ.diff(o, n), options,
+				new PrintStream(bytes, true, StandardCharsets.ISO_8859_1));
 		return bytes.toString(StandardCharsets.ISO_8859_1);
+	}
+
+	private static String enumType(String labels) {
+		return entry("TYPE", "e", "CREATE TYPE public.e AS ENUM (\n    " + labels + "\n);");
 	}
 
 	static void testTableOptionsAreManual() throws DumpException {
@@ -86,5 +96,43 @@ class PgScriptWriterTest {
 				table + entry("SEQUENCE", "t_id_seq", String.format(id, "ALWAYS", 5)));
 		check(p.contains("ALTER TABLE public.t ALTER COLUMN id SET GENERATED ALWAYS\n    SET START WITH 1\n"
 				+ "    SET INCREMENT BY 5\n    SET NO MINVALUE\n    SET CACHE 1;"), p);
+	}
+
+	static void testEnumValuesAreAddedBeforeTheTransaction() throws DumpException {
+		String p = patch(enumType("'b',\n    'd'"), enumType("'a',\n    'b',\n    'c',\n    'd',\n    'e'"));
+		check(p.contains("ALTER TYPE public.e ADD VALUE IF NOT EXISTS 'a' BEFORE 'b';\n"
+				+ "ALTER TYPE public.e ADD VALUE IF NOT EXISTS 'c' AFTER 'b';\n"
+				+ "ALTER TYPE public.e ADD VALUE IF NOT EXISTS 'e' AFTER 'd';"), p);
+		check(!p.contains("BEGIN;"), "nothing else to put in a transaction");
+		String q = patch(enumType("'b'") + entry("VIEW", "v", "CREATE VIEW public.v AS SELECT 1;"),
+				enumType("'b',\n    'c'") + entry("VIEW", "v", "CREATE VIEW public.v AS SELECT 'c'::public.e;"));
+		check(q.indexOf("ADD VALUE") < q.indexOf("BEGIN;") && q.indexOf("BEGIN;") < q.indexOf("CREATE VIEW"), q);
+	}
+
+	static void testRemovedOrReorderedEnumValuesAreManual() throws DumpException {
+		check(patch(enumType("'a',\n    'b'"), enumType("'b',\n    'a'")).contains("-- MANUAL: TYPE public.e changed:"
+				+ " enum values were removed or reordered"), "reordered");
+		check(patch(enumType("'a',\n    'b'"), enumType("'a'")).contains("-- MANUAL:"), "removed");
+	}
+
+	static void testTransaction() throws DumpException {
+		String a = entry("VIEW", "v", "CREATE VIEW public.v AS SELECT 1;");
+		String b = entry("VIEW", "v", "CREATE VIEW public.v AS SELECT 2;");
+		String p = patch(a, b);
+		check(p.contains("\nBEGIN;\n") && p.trim().endsWith("COMMIT;"), p);
+		String q = patch(a, b, new Options(false));
+		check(!q.contains("BEGIN;") && !q.contains("COMMIT;"), q);
+		check(!patch(a, a).contains("BEGIN;"), "no transaction when nothing changes");
+	}
+
+	static void testConstraintWarnings() throws DumpException {
+		String table = entry("TABLE", "t", "CREATE TABLE public.t (\n    a integer\n);");
+		String unique = entry("CONSTRAINT", "t t_a_key", "ALTER TABLE ONLY public.t\n    ADD CONSTRAINT t_a_key UNIQUE (a);");
+		String check = entry("CHECK CONSTRAINT", "t t_chk",
+				"ALTER TABLE public.t\n    ADD CONSTRAINT t_chk CHECK ((a > 0)) NOT VALID;");
+		String p = patch(table, table + unique + check);
+		check(p.contains("-- WARNING: this fails if existing rows have duplicate values."), p);
+		check(!p.contains("do not pass the check"), "NOT VALID does not check existing rows");
+		check(!patch("", table + unique).contains("WARNING"), "a new table has no rows");
 	}
 }

@@ -6,13 +6,13 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 DBSync4 reads two PostgreSQL schema dumps (`pg_dump --schema-only`), an old one and a new one, and prints a SQL script that changes the old schema into the new one. It is plain Java 17 with no dependencies and no build tool.
 
-The tool is being rebuilt by following `UpgradePlan.md`. Read the plan before changing the design. Milestones 1–3 are done; milestone 4 (views over changed columns, enum values, the transaction wrapper) is next.
+The tool is being rebuilt by following `UpgradePlan.md`. Read the plan before changing the design. Milestones 1–4 are done; milestone 5 (pg_dump version check, `redump.sh`, `--privileges`, `--owners`) is next.
 
 ## Build, run, test
 
 ```sh
 ./build.sh                                        # wipes build/, compiles src/ (--release 17), makes build/DBSync4.jar
-java -jar build/DBSync4.jar old.sql new.sql > patch.sql   # optional --db postgres (the default)
+java -jar build/DBSync4.jar old.sql new.sql > patch.sql   # options: --db postgres (default), --no-transaction
 ./test.sh [case ...]                              # unit tests, then compare output with each case's expected files
 ./test.sh --update [case ...]                     # record the current output as expected
 ./roundtrip.sh [case ...]                         # check that the patch really produces the new schema
@@ -25,7 +25,7 @@ test/make-fixtures.sh                             # rebuild the fixtures that pg
   - loads `old.sql` into a throwaway cluster;
   - applies the patch, stopping at the first error;
   - dumps the result and compares it with a dump of `new.sql`, ignoring column order.
-- **Round-trip status:** all six cases pass.
+- **Round-trip status:** all seven cases pass.
 - **Requirements:** `initdb`, `pg_ctl`, `psql` and `pg_dump` must be on PATH, or `PG_BIN` must point to their directory.
   - The cluster (`test/lib.sh`) uses only a Unix socket in a temporary directory, with no TCP, and is deleted on exit.
   - Set `TMPDIR` to choose where that directory goes.
@@ -42,6 +42,7 @@ Each case in `test/fixtures/postgres/<case>/` has `old.sql`, `new.sql`, `expecte
   - `alter-columns`
   - `objects`, which covers every kind of object except changes to table columns
   - `tables`, which covers changes to table columns
+  - `depends`, which covers objects that must be re-created because something they use changes, and enum values
 
   Edit the source `.sql` files, not the generated dumps. Then run `test/make-fixtures.sh` and `./test.sh --update`.
 - Dumps are made with `--restrict-key=dbsync`, so the same schema always gives the same file.
@@ -50,6 +51,7 @@ Each case in `test/fixtures/postgres/<case>/` has `old.sql`, `new.sql`, `expecte
 
 **Shared code in `dbsync/`** knows no SQL dialect:
 
+- **`Options`:** choices from the command line, passed to the writer.
 - **`Dialect`:** one per database. It provides a `DumpReader` and a `ScriptWriter`; `Main` registers them and picks one with `--db`.
 - **`DumpReader`:** turns a file into a `Dump`, made of the settings and the `DumpEntry` list.
   - Each `DumpEntry` holds the kind, schema, name, the verbatim statements, the owner statements (kept apart), the `normalized` text and the position in the dump.
@@ -70,10 +72,13 @@ Each case in `test/fixtures/postgres/<case>/` has `old.sql`, `new.sql`, `expecte
   - Rejects dumps that contain data or have no headers.
 - **`PgTableParser`:** reads pg_dump's `CREATE TABLE` into columns (type, collation, default, not-null, generated, other), table options and extra statements. It returns null for typed tables, `PARTITION OF` and foreign tables.
 - **`PgSql`:** quotes identifiers, and reads names out of statements: the table an object belongs to, the table a foreign key references, constraint and column names, and a function's RETURNS clause.
-- **`PgScriptWriter`:** turns changes into actions in three phases.
+- **`PgScriptWriter`:** turns changes into actions in four phases.
+  0. **Enum values:** `ADD VALUE IF NOT EXISTS`, before `BEGIN`, because a value added inside a transaction cannot be used until it commits.
   1. **Drops:** in reverse order of the old dump.
   2. **Creates and changes:** in the order of the new dump. pg_dump's order already puts dependencies first.
   3. **DESTRUCTIVE drops:** columns, tables, sequences, routines, types, schemas and extensions.
+
+  Phases 1–3 are wrapped in `BEGIN`/`COMMIT` unless `--no-transaction` is given.
 
   How each change is written:
   - **New objects** are copied verbatim from the new dump.
@@ -88,6 +93,8 @@ Each case in `test/fixtures/postgres/<case>/` has `old.sql`, `new.sql`, `expecte
   - **Objects of a removed table** (its constraints, indexes, triggers, defaults and owned sequences) are not dropped separately.
   - **Comments** go with their object.
   - **Foreign keys** that did not change are dropped and created again only when a key they reference (a PK, a UNIQUE constraint or a unique index) is.
+  - **Objects that use what changes** (`usersToRecreate`): unchanged views, matviews, rules, policies, triggers, indexes, defaults and CHECKs that use a dropped or re-created table, view or routine, or a column whose type changes, are dropped and created again, transitively through views. Use is judged by identifier names, so false positives are possible and harmless.
+  - **WARNINGs** mark statements that check existing rows: new constraints and unique indexes on existing tables, NOT NULL, and type changes.
   - **ACLs and owners** are not managed. An object that is re-created gets the old dump's GRANTs back.
 
 ## Gotchas

@@ -277,15 +277,28 @@ Each milestone builds and works.
    - **Not done** (left for milestone 4):
      - Views that use a column whose type changes still make `ALTER COLUMN TYPE` fail; the WARNING says so.
      - New constraints on tables with rows have no WARNING yet.
-4. **Ordering and safety.**
-   - Re-create views that use changed tables, and views that depend on re-created views.
-   - Add enum values.
-   - Add the transaction wrapper.
-   - Make the DESTRUCTIVE section active or commented out, depending on your answer to question 1.
-   - Add WARNING comments for constraints and unique indexes added to existing tables.
+4. **Ordering and safety. (Done 2026-12-03.)**
+   - **Objects that use what changes** are dropped first and created again afterwards, with their comments and grants, because PostgreSQL refuses the change otherwise:
+     - for a column whose type, collation or generated expression changes: views, materialized views, rules, policies and triggers that use it;
+     - for a table, view or routine that is dropped or re-created: those, plus indexes, defaults and CHECK constraints that use it;
+     - in turn, objects that use a re-created view, for example a view on a view, a materialized view's index, or a view's INSTEAD OF trigger;
+     - a column default inside `CREATE TABLE` that calls a re-created routine is dropped and set again.
+     
+     Use is judged by the names an object's SQL contains, so an object may be re-created that did not need to be; that is safe. Routines with SQL-standard bodies and generated columns that use a re-created routine are not handled; the WARNING says so.
+   - **Enum values:** new values are added with `ALTER TYPE ... ADD VALUE IF NOT EXISTS ... BEFORE/AFTER`, in a section before the transaction. A value added inside a transaction cannot be used until it commits, and the patch may use it. Removed or reordered values are MANUAL.
+   - **Transaction:** everything else is wrapped in `BEGIN` and `COMMIT`; `--no-transaction` leaves them out. The header says to apply the patch with `psql -v ON_ERROR_STOP=1`.
+   - **DESTRUCTIVE section:** active, as recommended in question 1, which has no answer yet.
+   - **WARNINGs:** a new or changed PK, UNIQUE, EXCLUDE, CHECK or foreign-key constraint, or unique index, on an existing table gets a WARNING that it checks the existing rows (not for `NOT VALID`).
+   - **New fixture `depends`:** it covers:
+     - a column type change used by a view, a view on that view, a materialized view with an index, an INSTEAD OF trigger, a policy and an `UPDATE OF` trigger;
+     - a changed view with an unchanged view on it;
+     - a function whose result type changes, used by a view and a column default;
+     - enum values that the same patch uses.
+     
+     All seven cases pass the round trip; there are 44 unit tests.
 5. **Finish.**
    - Add the pg_dump version check and `redump.sh`.
-   - Add `--privileges` and `--owners`, and finish the other command-line options.
+   - Add `--privileges` and `--owners`.
    - Rewrite README.md and CLAUDE.md.
    - Remove the unused `src/META-INF/MANIFEST.MF`.
 
@@ -303,7 +316,7 @@ Each milestone builds and works.
 ## 7. Questions for you
 
 1. **Destructive statements:** should the tool write them active, or commented out by default (with a flag to enable them)?
-   - I recommend writing them active, in the marked final section, because you review every patch anyway.
+   - I recommend writing them active, in the marked final section, because you review every patch anyway. Milestone 4 does this for now.
 2. **Test fixtures:** the BookLion2 schema dumps are now copied into `test/fixtures/postgres/` as part of milestone 1. Remove them before committing if they should not be in this public repository.
 3. **Existing tools:** do you want to look at these before investing in the rewrite? Several already do this job:
    - migra, whose original is archived; a maintained fork, MigraDiff, can diff dump files;

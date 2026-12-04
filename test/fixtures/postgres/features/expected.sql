@@ -1,6 +1,8 @@
 -- DBSync4 patch
 --   from: test/fixtures/postgres/features/old.sql (pg_dump version 18.6)
 --   to:   test/fixtures/postgres/features/new.sql (pg_dump version 18.6)
+--
+-- Review it, then apply it with: psql -v ON_ERROR_STOP=1 -f patch.sql
 
 SET statement_timeout = 0;
 SET lock_timeout = 0;
@@ -15,6 +17,8 @@ SET client_min_messages = warning;
 SET row_security = off;
 SET default_tablespace = '';
 SET default_table_access_method = heap;
+
+BEGIN;
 
 -- ============================================================
 -- Create and change objects
@@ -95,3 +99,5 @@ CREATE TRIGGER f_widget_touch BEFORE UPDATE ON public.f_widget FOR EACH ROW EXEC
 -- Add FK CONSTRAINT f_widget_owner_fkey on public.f_widget
 ALTER TABLE ONLY public.f_widget
     ADD CONSTRAINT f_widget_owner_fkey FOREIGN KEY (owner_id) REFERENCES public.login_user(user_id) ON DELETE CASCADE;
+
+COMMIT;

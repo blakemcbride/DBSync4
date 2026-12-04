@@ -45,6 +45,7 @@ public final class Main {
 	/** Runs the program; returns the exit status (0 success, 1 output error, 2 bad input or usage). */
 	static int run(String[] args, PrintStream out, PrintStream err) {
 		String db = "postgres";
+		boolean transaction = true;
 		List<String> files = new ArrayList<>();
 		for (int i = 0; i < args.length; i++) {
 			String a = args[i];
@@ -57,6 +58,8 @@ public final class Main {
 				db = args[i];
 			} else if (a.startsWith("--db="))
 				db = a.substring("--db=".length());
+			else if (a.equals("--no-transaction"))
+				transaction = false;
 			else if (a.startsWith("-") && a.length() > 1) {
 				err.println("dbsync4: unknown option " + a);
 				return usage(err);
@@ -74,7 +77,7 @@ public final class Main {
 			DumpReader reader = dialect.reader();
 			Dump oldDump = reader.read(Path.of(files.get(0)));
 			Dump newDump = reader.read(Path.of(files.get(1)));
-			dialect.writer().write(oldDump, newDump, Differ.diff(oldDump, newDump), out);
+			dialect.writer().write(oldDump, newDump, Differ.diff(oldDump, newDump), new Options(transaction), out);
 			out.flush();
 			return out.checkError() ? 1 : 0;
 		} catch (IOException e) {
@@ -88,11 +91,14 @@ public final class Main {
 
 	private static int usage(PrintStream s) {
 		s.println("Usage: java -jar DBSync4.jar [--db " + String.join("|", DIALECTS.keySet())
-				+ "] old-schema.sql new-schema.sql > patch.sql");
+				+ "] [--no-transaction] old-schema.sql new-schema.sql > patch.sql");
 		s.println();
 		s.println("Compares two schema-only dumps (for PostgreSQL: pg_dump --schema-only, both made");
 		s.println("by the same pg_dump version) and writes a script that changes the old schema into");
-		s.println("the new one.  --db defaults to postgres.");
+		s.println("the new one.");
+		s.println();
+		s.println("  --db NAME           the database the dumps come from (default: postgres)");
+		s.println("  --no-transaction    do not wrap the patch in BEGIN and COMMIT");
 		return 2;
 	}
 }

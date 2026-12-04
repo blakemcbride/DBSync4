@@ -6,6 +6,7 @@ import dbsync.Differ;
 import dbsync.Dump;
 import dbsync.DumpEntry;
 import dbsync.DumpException;
+import dbsync.Options;
 import dbsync.ScriptWriter;
 import dbsync.Sql;
 import dbsync.TableDiff;
@@ -14,12 +15,15 @@ import dbsync.postgres.PgLexer.Token;
 import dbsync.postgres.PgSql.QName;
 
 import java.io.PrintStream;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
+import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -31,8 +35,10 @@ import java.util.Set;
  * place where PostgreSQL allows it and otherwise dropped and created again.
  * Tables are changed column by column with ALTER TABLE.
  *
- * <p>The script has three sections:
+ * <p>The script has these sections:
  * <ol>
+ * <li>New enum values, before the transaction: a value added inside a transaction
+ *     cannot be used until the transaction commits.</li>
  * <li>Drops of objects that were removed or must be re-created, in reverse order
  *     of the old dump, so that an object is dropped before what it depends on.</li>
  * <li>Creates and changes, in the order of the new dump, which pg_dump arranges so
@@ -40,6 +46,11 @@ import java.util.Set;
  * <li>DESTRUCTIVE drops of removed columns, tables, sequences, routines, types,
  *     schemas and extensions, in reverse order of the old dump.</li>
  * </ol>
+ *
+ * <p>Unless --no-transaction is given, everything after the enum values is
+ * wrapped in BEGIN and COMMIT.  Objects that use something that is dropped or
+ * re-created, or a column whose type changes, are dropped first and created
+ * again afterwards, because PostgreSQL would refuse the change otherwise.
  *
  * <p>Objects that belong to a removed table (its indexes, constraints, triggers,
  * owned sequences and so on) are not dropped separately; they go with the table.
@@ -50,9 +61,9 @@ import java.util.Set;
 public final class PgScriptWriter implements ScriptWriter {
 
 	@Override
-	public void write(Dump oldDump, Dump newDump, List<Change> changes, PrintStream out) {
+	public void write(Dump oldDump, Dump newDump, List<Change> changes, Options options, PrintStream out) {
 		try {
-			new Plan(oldDump, newDump, changes).write(out);
+			new Plan(oldDump, newDump, changes).write(options, out);
 		} catch (DumpException e) {
 			// The statements were already read once by PgDumpReader, so reading them again cannot fail.
 			throw new IllegalStateException(e);
@@ -60,6 +71,8 @@ public final class PgScriptWriter implements ScriptWriter {
 	}
 
 	private enum Phase {
+		VALUES("Add enum values.  Each commits on its own, before the transaction, because a value\n"
+				+ "-- added inside a transaction cannot be used until the transaction commits."),
 		DROP("Drop objects that were removed or are re-created below"),
 		CREATE("Create and change objects"),
 		DESTRUCTIVE("DESTRUCTIVE: drop removed columns, tables, sequences, routines, types, schemas and extensions");
@@ -96,6 +109,15 @@ public final class PgScriptWriter implements ScriptWriter {
 	private static final Set<String> SCHEMALESS_DROP_KINDS = Set.of("SCHEMA", "EXTENSION", "EVENT TRIGGER",
 			"PUBLICATION", "SUBSCRIPTION", "SERVER", "FOREIGN DATA WRAPPER", "ACCESS METHOD");
 	/** Words that start an option in an identity column's sequence options. */
+	/** Kinds that are dropped and created again when something they use is dropped or re-created. */
+	private static final Set<String> DEPENDENT_KINDS = Set.of("VIEW", "MATERIALIZED VIEW", "RULE", "POLICY",
+			"TRIGGER", "INDEX", "DEFAULT", "CHECK CONSTRAINT");
+	/** Kinds that must be dropped and created again before a column they use can change type. */
+	private static final Set<String> COLUMN_DEPENDENT_KINDS = Set.of("VIEW", "MATERIALIZED VIEW", "RULE", "POLICY",
+			"TRIGGER");
+	/** Kinds whose dropping or re-creating affects the objects that use them. */
+	private static final Set<String> USED_KINDS = Set.of("TABLE", "VIEW", "MATERIALIZED VIEW", "FOREIGN TABLE",
+			"FUNCTION", "PROCEDURE", "AGGREGATE");
 	private static final Set<String> SEQUENCE_OPTION_WORDS = Set.of("START", "INCREMENT", "MINVALUE", "MAXVALUE",
 			"CACHE", "CYCLE", "NO", "AS", "SEQUENCE", "LOGGED", "UNLOGGED", "RESTART", "OWNED");
 
@@ -167,6 +189,7 @@ public final class PgScriptWriter implements ScriptWriter {
 			planAddedColumns();
 
 			List<DumpEntry[]> keyDependents = foreignKeysToRecreate();
+			List<DumpEntry[]> users = usersToRecreate();
 
 			// Comments and grants that go with an object that is dropped or re-created
 			// are handled with that object, not on their own.
@@ -179,6 +202,10 @@ public final class PgScriptWriter implements ScriptWriter {
 				}
 			}
 			for (DumpEntry[] pair : keyDependents) {
+				markAttachments(pair[0], oldDump);
+				markAttachments(pair[1], newDump);
+			}
+			for (DumpEntry[] pair : users) {
 				markAttachments(pair[0], oldDump);
 				markAttachments(pair[1], newDump);
 			}
@@ -202,21 +229,69 @@ public final class PgScriptWriter implements ScriptWriter {
 							changeTable(c.oldEntry(), c.newEntry(), c.table());
 						else
 							switch (modes.get(c)) {
-								case IN_PLACE -> changeInPlace(c.newEntry());
-								case RECREATE -> recreate(c.oldEntry(), c.newEntry(), "changed; re-created below");
-								case MANUAL -> manual(c.oldEntry(), c.newEntry(), manualReason(c.newEntry()));
+								case IN_PLACE -> changeInPlace(c.oldEntry(), c.newEntry());
+								case RECREATE -> recreate(c.oldEntry(), c.newEntry(), "changed; re-created below", true);
+								case MANUAL -> manual(c.oldEntry(), c.newEntry(), manualReason(c.oldEntry(), c.newEntry()));
 							}
 					}
 				}
 			}
 			for (DumpEntry[] pair : keyDependents)
-				recreate(pair[0], pair[1], "re-created below because a key it references is re-created");
+				recreate(pair[0], pair[1], "re-created below because a key it references is re-created", false);
+			for (DumpEntry[] pair : users)
+				recreate(pair[0], pair[1], "re-created below because something it uses is dropped or changed", false);
+			resetDefaultsUsingRoutines();
+		}
+
+		/**
+		 * A default written inside CREATE TABLE that calls a routine which is
+		 * dropped and created again would make the drop fail, so it is dropped
+		 * first and set again afterwards.
+		 */
+		private void resetDefaultsUsingRoutines() throws DumpException {
+			Set<String> routines = new HashSet<>();
+			for (Change c : changes) {
+				DumpEntry o = c.oldEntry();
+				boolean dropped = c.type() == Change.Type.DROP || modes.get(c) == Mode.RECREATE;
+				int paren = o == null ? -1 : o.name().indexOf('(');
+				if (dropped && paren > 0)
+					routines.add(o.name().substring(0, paren));
+			}
+			if (routines.isEmpty())
+				return;
+			for (Map.Entry<String, DumpEntry> e : oldByKey.entrySet()) {
+				DumpEntry o = e.getValue();
+				DumpEntry n = newByKey.get(e.getKey());
+				if (o.table() == null || n == null || n.table() == null)
+					continue;
+				for (ColumnDef oc : o.table().columns()) {
+					if (oc.defaultValue() == null)
+						continue;
+					boolean uses = false;
+					for (Token t : PgLexer.tokens(oc.defaultValue().text()))
+						uses |= t.isIdent() && routines.contains(PgSql.identValue(t));
+					if (!uses)
+						continue;
+					String table = PgSql.qualify(o.schema(), o.name());
+					String col = PgSql.quoteIdent(oc.name());
+					add(Phase.DROP, o.position(), "-- Drop the default of " + col + " on " + label(o)
+							+ " (set again below because a routine it calls is re-created)\nALTER TABLE IF EXISTS "
+							+ table + " ALTER COLUMN " + col + " DROP DEFAULT;");
+					for (ColumnDef nc : n.table().columns())
+						if (nc.name().equals(oc.name()) && nc.defaultValue() != null)
+							add(Phase.CREATE, n.position(), "-- Set the default of " + col + " on " + label(n)
+									+ " again\nALTER TABLE " + table + " ALTER COLUMN " + col + " SET DEFAULT "
+									+ nc.defaultValue().text() + ";");
+				}
+			}
 		}
 
 		/** Decides how a changed object other than a parsed table is brought up to date. */
 		private Mode mode(DumpEntry o, DumpEntry n) throws DumpException {
 			switch (n.kind()) {
-				case "TABLE", "FOREIGN TABLE", "TYPE", "DOMAIN", "SCHEMA", "EXTENSION", "ACL":
+				case "TYPE":
+					return enumSql(o, n) != null ? Mode.IN_PLACE : Mode.MANUAL;
+				case "TABLE", "FOREIGN TABLE", "DOMAIN", "SCHEMA", "EXTENSION", "ACL":
 					return Mode.MANUAL;
 				case "FUNCTION", "PROCEDURE":
 					if (PgSql.returnsClause(o).equals(PgSql.returnsClause(n)))
@@ -233,7 +308,9 @@ public final class PgScriptWriter implements ScriptWriter {
 			}
 		}
 
-		private static String manualReason(DumpEntry n) {
+		private static String manualReason(DumpEntry o, DumpEntry n) throws DumpException {
+			if (n.kind().equals("TYPE") && enumLabels(o) != null && enumLabels(n) != null)
+				return "enum values were removed or reordered, which PostgreSQL cannot do in place";
 			return switch (n.kind()) {
 				case "TABLE" -> "DBSync4 cannot compare this form of table definition";
 				case "SEQUENCE" -> "DBSync4 cannot change this sequence in place";
@@ -332,6 +409,128 @@ public final class PgScriptWriter implements ScriptWriter {
 					columnExtras.put(key, new ColumnExtra(" DEFAULT " + expr, List.copyOf(before)));
 				}
 			}
+		}
+
+		/** The labels of an enum type as written ('a', 'b', ...), or null if the entry is not an enum. */
+		private static List<String> enumLabels(DumpEntry e) throws DumpException {
+			String st = PgSql.firstStatement(e);
+			if (!e.kind().equals("TYPE") || st == null)
+				return null;
+			PgSql.Cursor c = new PgSql.Cursor(st);
+			if (!c.words("CREATE", "TYPE") || c.qname(e.schema()) == null || !c.words("AS", "ENUM"))
+				return null;
+			List<String> labels = new ArrayList<>();
+			for (Token t : c.tokens())
+				if (t.kind() == PgLexer.Kind.STRING)
+					labels.add(t.text());
+			return labels;
+		}
+
+		/**
+		 * For an enum that only gained values, the statements that add them in
+		 * the right places; otherwise null.  IF NOT EXISTS lets the patch run
+		 * again after a later statement fails.
+		 */
+		private static String enumSql(DumpEntry o, DumpEntry n) throws DumpException {
+			List<String> old = enumLabels(o);
+			List<String> now = enumLabels(n);
+			if (old == null || now == null)
+				return null;
+			int k = 0;
+			for (String label : now)
+				if (k < old.size() && label.equals(old.get(k)))
+					k++;
+			if (k != old.size() || now.size() == old.size())
+				return null;
+			String type = PgSql.qualify(n.schema(), n.name());
+			List<String> out = new ArrayList<>();
+			Set<String> present = new HashSet<>(old);
+			for (int i = 0; i < now.size(); i++) {
+				String label = now.get(i);
+				if (present.contains(label))
+					continue;
+				String where = "";
+				if (i > 0)
+					where = " AFTER " + now.get(i - 1);
+				else if (!old.isEmpty())
+					where = " BEFORE " + old.get(0);
+				out.add("ALTER TYPE " + type + " ADD VALUE IF NOT EXISTS " + label + where + ";");
+				present.add(label);
+			}
+			return String.join("\n", out);
+		}
+
+		/** The identifiers an entry's statements use, as raw values. */
+		private static Set<String> identifiers(DumpEntry e) throws DumpException {
+			Set<String> out = new HashSet<>();
+			for (String st : e.statements())
+				for (Token t : PgLexer.tokens(st))
+					if (t.isIdent())
+						out.add(PgSql.identValue(t));
+			return out;
+		}
+
+		/**
+		 * Unchanged objects that must be dropped and created again because
+		 * PostgreSQL would otherwise refuse a change: objects that use a table,
+		 * view or routine that is dropped or re-created, and views, rules,
+		 * policies and triggers that use a column whose type changes.  Objects
+		 * that use a re-created view are found in turn.  Use is judged by name,
+		 * so an object may be re-created that did not need to be, which is safe.
+		 * Returns pairs of {old entry, new entry}.
+		 */
+		private List<DumpEntry[]> usersToRecreate() throws DumpException {
+			Deque<QName> used = new ArrayDeque<>();
+			for (Change c : changes) {
+				DumpEntry o = c.oldEntry();
+				boolean dropped = c.type() == Change.Type.DROP || modes.get(c) == Mode.RECREATE;
+				if (dropped && USED_KINDS.contains(o.kind())) {
+					int paren = o.name().indexOf('(');
+					used.add(new QName(o.schema(), paren < 0 ? o.name() : o.name().substring(0, paren)));
+				}
+			}
+			List<String[]> columns = new ArrayList<>();
+			for (Map.Entry<QName, TableDiff> e : tableDiffs.entrySet())
+				for (ColumnChange cc : e.getValue().changed()) {
+					ColumnDef oc = cc.oldColumn();
+					ColumnDef nc = cc.newColumn();
+					if (!Sql.same(oc.type(), nc.type()) || !Sql.same(oc.collation(), nc.collation())
+							|| !Sql.same(oc.generated(), nc.generated()))
+						columns.add(new String[] {e.getKey().name(), nc.name()});
+				}
+
+			Map<DumpEntry, Set<String>> candidates = new LinkedHashMap<>();
+			for (Map.Entry<String, DumpEntry> e : oldByKey.entrySet()) {
+				DumpEntry o = e.getValue();
+				DumpEntry n = newByKey.get(e.getKey());
+				if (DEPENDENT_KINDS.contains(o.kind()) && n != null && !changedKeys.contains(o.key())
+						&& !removedRelations.contains(PgSql.owningTable(o)))
+					candidates.put(o, identifiers(o));
+			}
+			List<DumpEntry[]> pairs = new ArrayList<>();
+			Set<DumpEntry> chosen = new HashSet<>();
+			for (Map.Entry<DumpEntry, Set<String>> c : candidates.entrySet())
+				for (String[] col : columns)
+					if (COLUMN_DEPENDENT_KINDS.contains(c.getKey().kind()) && c.getValue().contains(col[0])
+							&& c.getValue().contains(col[1]) && chosen.add(c.getKey()))
+						choose(c.getKey(), pairs, used);
+			Set<QName> seen = new HashSet<>();
+			while (!used.isEmpty()) {
+				QName q = used.poll();
+				if (!seen.add(q))
+					continue;
+				for (Map.Entry<DumpEntry, Set<String>> c : candidates.entrySet())
+					if (c.getValue().contains(q.name()) && chosen.add(c.getKey()))
+						choose(c.getKey(), pairs, used);
+			}
+			return pairs;
+		}
+
+		/** Adds an object to re-create, and if it is a view, to the things whose users are looked for. */
+		private void choose(DumpEntry o, List<DumpEntry[]> pairs, Deque<QName> used) {
+			pairs.add(new DumpEntry[] {o, newByKey.get(o.key())});
+			if (RELATION_KINDS.contains(o.kind()))
+				used.add(new QName(o.schema(), o.name()));
 		}
 
 		/**
@@ -631,7 +830,47 @@ public final class PgScriptWriter implements ScriptWriter {
 		}
 
 		private void create(DumpEntry n) throws DumpException {
-			add(Phase.CREATE, n.position(), "-- Add " + label(n) + "\n" + String.join("\n", n.statements()));
+			String warning = dataWarning(n);
+			add(Phase.CREATE, n.position(), "-- Add " + label(n) + "\n" + (warning == null ? "" : warning + "\n")
+					+ String.join("\n", n.statements()));
+		}
+
+		/**
+		 * For a constraint or unique index on a table that already exists, a
+		 * WARNING that creating it checks the rows already there; otherwise null.
+		 */
+		private String dataWarning(DumpEntry n) throws DumpException {
+			String norm = n.normalized();
+			String what;
+			switch (n.kind()) {
+				case "CHECK CONSTRAINT" -> what = "fails if existing rows do not pass the check";
+				case "FK CONSTRAINT" -> what = "fails if existing rows refer to rows that do not exist";
+				case "CONSTRAINT" -> {
+					if (norm.contains("PRIMARY KEY"))
+						what = "fails if existing rows have duplicate or NULL values";
+					else if (norm.contains("UNIQUE"))
+						what = "fails if existing rows have duplicate values";
+					else if (norm.contains("EXCLUDE"))
+						what = "fails if existing rows conflict with each other";
+					else
+						what = "fails if existing rows do not satisfy it";
+				}
+				case "INDEX" -> {
+					if (!PgSql.isUniqueIndex(n))
+						return null;
+					what = "fails if existing rows have duplicate values";
+				}
+				default -> {
+					return null;
+				}
+			}
+			if (norm.contains("NOT VALID"))
+				return null;
+			QName table = PgSql.owningTable(n);
+			if (table == null || !oldByKey.containsKey(DumpEntry.key("TABLE", table.schema(), table.name()))
+					|| !newByKey.containsKey(DumpEntry.key("TABLE", table.schema(), table.name())))
+				return null;
+			return "-- WARNING: this " + what + ".";
 		}
 
 		private void drop(DumpEntry o) throws DumpException {
@@ -648,11 +887,15 @@ public final class PgScriptWriter implements ScriptWriter {
 			add(phase, o.position(), "-- Drop " + label(o) + " (removed)\n" + sql);
 		}
 
-		private void changeInPlace(DumpEntry n) throws DumpException {
-			add(Phase.CREATE, n.position(), "-- Change " + label(n) + "\n" + inPlaceSql(n));
+		private void changeInPlace(DumpEntry o, DumpEntry n) throws DumpException {
+			if (n.kind().equals("TYPE"))
+				add(Phase.VALUES, n.position(), "-- Change " + label(n) + "\n" + enumSql(o, n));
+			else
+				add(Phase.CREATE, n.position(), "-- Change " + label(n) + "\n" + inPlaceSql(n));
 		}
 
-		private void recreate(DumpEntry o, DumpEntry n, String why) throws DumpException {
+		/** Drops an object and creates it again; checkData adds the WARNING of {@link #dataWarning}. */
+		private void recreate(DumpEntry o, DumpEntry n, String why, boolean checkData) throws DumpException {
 			String sql = dropSql(o);
 			if (sql == null) {
 				manual(o, n, "DBSync4 does not know how to drop it");
@@ -661,10 +904,14 @@ public final class PgScriptWriter implements ScriptWriter {
 			add(Phase.DROP, o.position(), "-- Drop " + label(o) + " (" + why + ")\n" + sql);
 			StringBuilder text = new StringBuilder("-- Re-create " + label(n));
 			if (n.kind().equals("FUNCTION") || n.kind().equals("PROCEDURE"))
-				text.append("\n-- WARNING: its result type changed, so it is dropped and created again;"
-						+ " that fails if other objects use it.");
+				text.append("\n-- WARNING: its result type changed, so it is dropped and created again.  Views, indexes,"
+						+ "\n-- defaults and the like that use it are re-created too, but the drop fails if another"
+						+ "\n-- routine with a SQL-standard body or a generated column uses it.");
 			else if (n.kind().equals("MATERIALIZED VIEW"))
 				text.append("\n-- WARNING: it is created again without data; refresh it after the patch.");
+			String warning = checkData ? dataWarning(n) : null;
+			if (warning != null)
+				text.append('\n').append(warning);
 			text.append('\n').append(String.join("\n", n.statements()));
 			for (DumpEntry a : attachments(n, newDump))
 				if (!a.kind().equals("ACL"))
@@ -820,7 +1067,7 @@ public final class PgScriptWriter implements ScriptWriter {
 					sql += " USING " + col + "::" + nc.type().text();
 					out.add("-- WARNING: " + col + " changes type from " + oc.type().text() + " to "
 							+ nc.type().text() + ".\n-- This can rewrite the table, and fails if a value does not"
-							+ " convert or if a view or rule uses the column.");
+							+ " convert.");
 				}
 				out.add(sql + ";");
 			}
@@ -891,7 +1138,7 @@ public final class PgScriptWriter implements ScriptWriter {
 			actions.add(new Action(phase, position, actions.size(), text));
 		}
 
-		void write(PrintStream out) {
+		void write(Options options, PrintStream out) {
 			out.println("-- DBSync4 patch");
 			out.println("--   from: " + describe(oldDump));
 			out.println("--   to:   " + describe(newDump));
@@ -900,7 +1147,10 @@ public final class PgScriptWriter implements ScriptWriter {
 				out.println("-- The schemas are the same.");
 				return;
 			}
-			out.println();
+			out.println("--");
+			out.println("-- Review it, then apply it with: psql -v ON_ERROR_STOP=1 -f patch.sql");
+			if (!newDump.settings().isEmpty())
+				out.println();
 			for (String setting : newDump.settings())
 				out.println(setting);
 			Comparator<Action> order = Comparator.comparing(Action::phase)
@@ -909,9 +1159,15 @@ public final class PgScriptWriter implements ScriptWriter {
 			List<Action> sorted = new ArrayList<>(actions);
 			sorted.sort(order);
 			Phase current = null;
+			boolean begun = false;
 			for (Action a : sorted) {
 				if (a.phase() != current) {
 					current = a.phase();
+					if (options.transaction() && !begun && current != Phase.VALUES) {
+						out.println();
+						out.println("BEGIN;");
+						begun = true;
+					}
 					out.println();
 					out.println("-- ============================================================");
 					out.println("-- " + current.title);
@@ -919,6 +1175,10 @@ public final class PgScriptWriter implements ScriptWriter {
 				}
 				out.println();
 				out.println(a.text());
+			}
+			if (begun) {
+				out.println();
+				out.println("COMMIT;");
 			}
 		}
 

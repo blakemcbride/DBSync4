@@ -1,6 +1,8 @@
 -- DBSync4 patch
 --   from: test/fixtures/postgres/booklion/old.sql
 --   to:   test/fixtures/postgres/booklion/new.sql
+--
+-- Review it, then apply it with: psql -v ON_ERROR_STOP=1 -f patch.sql
 
 SET statement_timeout = 0;
 SET client_encoding = 'SQL_ASCII';
@@ -10,6 +12,8 @@ SET client_min_messages = warning;
 SET search_path = public, pg_catalog;
 SET default_tablespace = '';
 SET default_with_oids = false;
+
+BEGIN;
 
 -- ============================================================
 -- Drop objects that were removed or are re-created below
@@ -32,10 +36,12 @@ ALTER TABLE public.login_user ADD COLUMN record_user_id bigint NOT NULL;
 ALTER TABLE public.login_user ADD COLUMN user_status character(1) DEFAULT 'A'::bpchar NOT NULL;
 
 -- Add CHECK CONSTRAINT login_rct_chk on public.login_user
+-- WARNING: this fails if existing rows do not pass the check.
 ALTER TABLE login_user
     ADD CONSTRAINT login_rct_chk CHECK ((((record_change_type = 'N'::bpchar) OR (record_change_type = 'M'::bpchar)) OR (record_change_type = 'D'::bpchar)));
 
 -- Add CHECK CONSTRAINT login_user_status_chk on public.login_user
+-- WARNING: this fails if existing rows do not pass the check.
 ALTER TABLE login_user
     ADD CONSTRAINT login_user_status_chk CHECK ((((user_status = 'A'::bpchar) OR (user_status = 'D'::bpchar)) OR (user_status = 'B'::bpchar)));
 
@@ -94,6 +100,7 @@ CREATE INDEX login_user_h_record_user_idx ON login_user_h USING btree (record_us
 CREATE INDEX login_user_record_user_idx ON login_user USING btree (record_user_id);
 
 -- Add FK CONSTRAINT login_user_rec_user_fkey on public.login_user
+-- WARNING: this fails if existing rows refer to rows that do not exist.
 ALTER TABLE ONLY login_user
     ADD CONSTRAINT login_user_rec_user_fkey FOREIGN KEY (record_user_id) REFERENCES login_user(user_id);
 
@@ -107,3 +114,5 @@ ALTER TABLE ONLY login_user_h
 
 -- Drop COLUMN user_banned from TABLE public.login_user (removed)
 ALTER TABLE IF EXISTS public.login_user DROP COLUMN IF EXISTS user_banned;
+
+COMMIT;

@@ -1,6 +1,8 @@
 -- DBSync4 patch
 --   from: test/fixtures/postgres/objects/old.sql (pg_dump version 18.6)
 --   to:   test/fixtures/postgres/objects/new.sql (pg_dump version 18.6)
+--
+-- Review it, then apply it with: psql -v ON_ERROR_STOP=1 -f patch.sql
 
 SET statement_timeout = 0;
 SET lock_timeout = 0;
@@ -15,6 +17,8 @@ SET client_min_messages = warning;
 SET row_security = off;
 SET default_tablespace = '';
 SET default_table_access_method = heap;
+
+BEGIN;
 
 -- ============================================================
 -- Drop objects that were removed or are re-created below
@@ -98,7 +102,9 @@ CREATE PROCEDURE public.item_reset()
     AS $$ UPDATE public.item SET seq_no = 0 $$;
 
 -- Re-create FUNCTION public.item_total()
--- WARNING: its result type changed, so it is dropped and created again; that fails if other objects use it.
+-- WARNING: its result type changed, so it is dropped and created again.  Views, indexes,
+-- defaults and the like that use it are re-created too, but the drop fails if another
+-- routine with a SQL-standard body or a generated column uses it.
 CREATE FUNCTION public.item_total() RETURNS bigint
     LANGUAGE sql
     AS $$ SELECT count(*) FROM public.item $$;
@@ -183,6 +189,7 @@ ALTER TABLE ONLY public.event ATTACH PARTITION public.event_2026 FOR VALUES FROM
 ALTER TABLE ONLY public.item_note ALTER COLUMN note_id SET DEFAULT nextval('public.note_seq'::regclass);
 
 -- Re-create CONSTRAINT item_code_key on public.item
+-- WARNING: this fails if existing rows have duplicate values.
 ALTER TABLE ONLY public.item
     ADD CONSTRAINT item_code_key UNIQUE (code) WITH (fillfactor='90');
 
@@ -217,6 +224,7 @@ ALTER TABLE ONLY public.item_note
     ADD CONSTRAINT item_note_code_fkey FOREIGN KEY (code) REFERENCES public.item(code);
 
 -- Re-create FK CONSTRAINT item_note_item_fkey on public.item_note
+-- WARNING: this fails if existing rows refer to rows that do not exist.
 ALTER TABLE ONLY public.item_note
     ADD CONSTRAINT item_note_item_fkey FOREIGN KEY (item_id) REFERENCES public.item(item_id) ON DELETE CASCADE;
 
@@ -244,3 +252,5 @@ DROP EXTENSION IF EXISTS pg_trgm;
 
 -- Drop SCHEMA old_rpt (removed)
 DROP SCHEMA IF EXISTS old_rpt;
+
+COMMIT;

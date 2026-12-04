@@ -7,6 +7,7 @@
 #                   alter-columns/changes.sql
 #   objects         objects/setup.sql, dumped before and after objects/changes.sql
 #   tables          tables/setup.sql, dumped before and after tables/changes.sql
+#   depends         depends/setup.sql, dumped before and after depends/changes.sql
 #
 # The booklion case itself is never regenerated: it holds real pg_dump 9.x files.
 #
@@ -55,5 +56,10 @@ pg_load tb $FIX/tables/setup.sql || die "tables/setup.sql failed"
 dump tb $FIX/tables/old.sql
 pg_run tb $FIX/tables/changes.sql || die "tables/changes.sql failed"
 dump tb $FIX/tables/new.sql
+
+pg_load dp $FIX/depends/setup.sql || die "depends/setup.sql failed"
+dump dp $FIX/depends/old.sql
+pg_run dp $FIX/depends/changes.sql || die "depends/changes.sql failed"
+dump dp $FIX/depends/new.sql
 
 echo "Fixtures regenerated with $(pg_dump --version)."

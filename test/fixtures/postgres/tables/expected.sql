@@ -1,6 +1,8 @@
 -- DBSync4 patch
 --   from: test/fixtures/postgres/tables/old.sql (pg_dump version 18.6)
 --   to:   test/fixtures/postgres/tables/new.sql (pg_dump version 18.6)
+--
+-- Review it, then apply it with: psql -v ON_ERROR_STOP=1 -f patch.sql
 
 SET statement_timeout = 0;
 SET lock_timeout = 0;
@@ -15,6 +17,8 @@ SET client_min_messages = warning;
 SET row_security = off;
 SET default_tablespace = '';
 SET default_table_access_method = heap;
+
+BEGIN;
 
 -- ============================================================
 -- Drop objects that were removed or are re-created below
@@ -67,13 +71,13 @@ ALTER TABLE public.account ADD COLUMN tier public.tier;
 -- WARNING: required is NOT NULL and has no default, so adding it fails if the table has rows.
 ALTER TABLE public.account ADD COLUMN required text NOT NULL;
 -- WARNING: code changes type from text to character varying(30).
--- This can rewrite the table, and fails if a value does not convert or if a view or rule uses the column.
+-- This can rewrite the table, and fails if a value does not convert.
 ALTER TABLE public.account ALTER COLUMN code TYPE character varying(30) COLLATE pg_catalog."C" USING code::character varying(30);
 ALTER TABLE public.account ALTER COLUMN label TYPE text COLLATE pg_catalog."C";
 ALTER TABLE public.account ALTER COLUMN label DROP NOT NULL;
 ALTER TABLE public.account ALTER COLUMN balance DROP DEFAULT;
 -- WARNING: balance changes type from numeric(12,2) to numeric(14,2).
--- This can rewrite the table, and fails if a value does not convert or if a view or rule uses the column.
+-- This can rewrite the table, and fails if a value does not convert.
 ALTER TABLE public.account ALTER COLUMN balance TYPE numeric(14,2) USING balance::numeric(14,2);
 ALTER TABLE public.account ALTER COLUMN balance SET DEFAULT 1;
 ALTER TABLE public.account ALTER COLUMN status SET DEFAULT CASE
@@ -88,11 +92,13 @@ ALTER TABLE public.account ALTER COLUMN frozen DROP EXPRESSION;
 ALTER TABLE ONLY public.account ALTER COLUMN label SET STATISTICS 300;
 
 -- Re-create CHECK CONSTRAINT account_balance_chk on public.account
+-- WARNING: this fails if existing rows do not pass the check.
 ALTER TABLE public.account
     ADD CONSTRAINT account_balance_chk CHECK ((balance >= (1)::numeric));
 COMMENT ON CONSTRAINT account_balance_chk ON public.account IS 'Balance check';
 
 -- Add CHECK CONSTRAINT account_code_chk on public.account
+-- WARNING: this fails if existing rows do not pass the check.
 ALTER TABLE public.account
     ADD CONSTRAINT account_code_chk CHECK (((code)::text <> ''::text));
 
@@ -109,10 +115,11 @@ ALTER TABLE public.base_item ADD COLUMN price integer;
 ALTER TABLE public.event ADD COLUMN info text DEFAULT ''::text NOT NULL;
 ALTER TABLE public.event ADD COLUMN note text;
 -- WARNING: event_id changes type from bigint to numeric(20,0).
--- This can rewrite the table, and fails if a value does not convert or if a view or rule uses the column.
+-- This can rewrite the table, and fails if a value does not convert.
 ALTER TABLE public.event ALTER COLUMN event_id TYPE numeric(20,0) USING event_id::numeric(20,0);
 
 -- Re-create CHECK CONSTRAINT event_id_chk on public.event
+-- WARNING: this fails if existing rows do not pass the check.
 ALTER TABLE public.event
     ADD CONSTRAINT event_id_chk CHECK ((event_id >= (0)::numeric));
 
@@ -139,3 +146,5 @@ ALTER TABLE IF EXISTS public.account DROP COLUMN IF EXISTS "Mixed Name";
 
 -- Drop COLUMN "user" from TABLE public.account (removed)
 ALTER TABLE IF EXISTS public.account DROP COLUMN IF EXISTS "user";
+
+COMMIT;
