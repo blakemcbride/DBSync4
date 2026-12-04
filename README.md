@@ -16,21 +16,32 @@ the SQL update script.
 
 The reason DBSync is called DBSync4 is that it is the fourth version of this utility.
 
-It is written to support PostgreSQL and Microsoft SQL Server.  In practice, over the last 
-ten years, it has only been used with PostgreSQL.  It has been used in a production environment 
-for more than ten years.
+It supports PostgreSQL only.  Support for Microsoft SQL Server, which went unused for more than
+ten years, has been removed.  It has been used in a production environment for more than ten years.
 
-The text change script it generates consists of three sections as follows:
+The tool is being reworked to handle any schema that `pg_dump` produces; see
+[UpgradePlan.md](UpgradePlan.md).
 
-1. Remove all indexes and foreign keys
-2. Make the needed schema changes
-3. RE-add all the indexes and foreign keys
+Run ```build.sh``` to build (Java 17 or later).  Make both dumps with `pg_dump --schema-only`,
+using the same pg_dump version, then:
 
-In general, I delete the first and third sections and just use the second.  However,
-be careful, sometimes new foreign keys or indexes only appear in the third section and must be
-copied to the second section before deleting the third.
+```
+java -jar build/DBSync4.jar old-schema.sql new-schema.sql > patch.sql
+```
 
-Run ```build.sh``` to build.
+The script it generates has three sections:
+
+1. Drop objects that were removed, or that must be dropped and created again
+2. Create new objects and change existing ones
+3. DESTRUCTIVE: drop removed tables, sequences, functions, types, schemas and extensions
+
+New objects are created with the new dump's own SQL, so any kind of object pg_dump writes is
+handled.  Indexes and foreign keys are only touched when they change.  Anything DBSync4 cannot do
+itself is written as a `-- MANUAL:` comment that shows the old and new definitions.  Changes to the
+columns of existing tables are MANUAL for now; handling them is the next step in the plan.
+
+Run ```test.sh``` to check the output against recorded results, and ```roundtrip.sh``` to apply
+each test patch to a throwaway PostgreSQL cluster and confirm that it produces the new schema.
 
 You may want to take a look at [Stack360](https://github.com/blakemcbride/Stack360-Backend)
 It contains code to perform automatic schema updates when production systems are updated.
