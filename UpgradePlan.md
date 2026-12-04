@@ -250,16 +250,39 @@ Each milestone builds and works.
    - **Not done yet:**
      - `--privileges` and `--owners` (milestone 5). ACL entries and owner statements are skipped, except that an object that is re-created gets the old dump's GRANTs back.
      - Changes to existing enums, domains, types, schemas and extensions are MANUAL. Enum values are milestone 4.
-3. **Table diff.** Write `TableParser`, then compare columns, defaults, identity and generated columns.
-   - CHECK constraints written inside `CREATE TABLE` become their own entries.
-   - A comment on a removed column is not written separately.
-   - A DEFAULT entry on a dropped column is skipped.
+3. **Table diff. (Done 2026-12-03.)**
+   - **Shared model** (`dbsync/`): `TableDef`, `ColumnDef` and `Sql` (text as written plus a normalized form). `DumpEntry` gained `table` and `parent`, `Change` gained a `TableDiff`. `Differ` compares two parsed tables column by column, matched by name, so column order alone is not a change.
+   - **`PgTableParser`** reads pg_dump's `CREATE TABLE`. For each column it records:
+     - the type and collation;
+     - the default, including a multi-line `CASE`;
+     - `[CONSTRAINT n] NOT NULL [NO INHERIT]`;
+     - a `GENERATED` clause;
+     - anything else.
+     
+     It also records the table options and the extra statements in the entry (STATISTICS, STORAGE, COMPRESSION). Typed tables, `PARTITION OF` and foreign tables are not read; a change to one is MANUAL.
+   - **CHECK constraints** written inside `CREATE TABLE` become CHECK CONSTRAINT entries, with the table as their parent. A new table creates them itself; on an existing table they are added, dropped or re-created like any constraint, with their comments.
+   - **Old dumps:** constraints, triggers, policies, rules and defaults from pg_dump before PostgreSQL 11 get the current name, `"table name"`. This fixed the BookLion defaults, which were all named `history_id`.
+   - **Column changes**, in the CREATE section at the table's place:
+     - `ADD COLUMN`. A new identity column is added with its identity, and a new serial column with its default (its new sequence is created first), so that existing rows get values. NOT NULL with no default gets a WARNING.
+     - `TYPE ... USING col::type`, with a WARNING. A changed default is dropped first.
+     - `SET`/`DROP DEFAULT`, and `SET`/`DROP NOT NULL`, with a WARNING on SET. A named or NO INHERIT not-null uses PostgreSQL 18's `ADD CONSTRAINT ... NOT NULL`.
+     - Generated columns: `SET EXPRESSION` (PostgreSQL 17 or later) or `DROP EXPRESSION`; a change between generated and ordinary drops and adds the column, with a WARNING.
+     - Extra statements that were added or changed are copied. Ones that were removed are MANUAL.
+     - Table options (UNLOGGED, INHERITS, PARTITION BY, WITH) are MANUAL.
+   - **Removed columns** are dropped in the DESTRUCTIVE section; comments on them are not dropped separately. If an added column has exactly the same definition, a NOTE suggests `RENAME COLUMN`.
+   - **Identity changes** use `SET GENERATED` and `SET` for each sequence option, so the sequence keeps its current value.
+   - **Partitions:** changes that the parent's change already makes on its partitions (columns, types, CHECK constraints) are not repeated for the partition.
+   - **New fixture `tables`:** it covers all of the above, including a partitioned and an inheritance parent, a column reordering and a rename.
+   - **Tests:** all six cases pass the round trip. The `tables` patch was also applied to tables with rows: the new serial and identity columns got values, and the column with a WARNING failed as expected. There are 40 unit tests.
+   - **Not done** (left for milestone 4):
+     - Views that use a column whose type changes still make `ALTER COLUMN TYPE` fail; the WARNING says so.
+     - New constraints on tables with rows have no WARNING yet.
 4. **Ordering and safety.**
    - Re-create views that use changed tables, and views that depend on re-created views.
    - Add enum values.
    - Add the transaction wrapper.
    - Make the DESTRUCTIVE section active or commented out, depending on your answer to question 1.
-   - Add WARNING comments for column changes.
+   - Add WARNING comments for constraints and unique indexes added to existing tables.
 5. **Finish.**
    - Add the pg_dump version check and `redump.sh`.
    - Add `--privileges` and `--owners`, and finish the other command-line options.

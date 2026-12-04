@@ -26,47 +26,31 @@ ALTER TABLE IF EXISTS public.invoice DROP CONSTRAINT IF EXISTS invoice_customer_
 -- Drop INDEX public.invoice_issued_idx (changed; re-created below)
 DROP INDEX IF EXISTS public.invoice_issued_idx;
 
+-- Drop CHECK CONSTRAINT customer_status_chk on public.customer (changed; re-created below)
+ALTER TABLE IF EXISTS public.customer DROP CONSTRAINT IF EXISTS customer_status_chk;
+
 -- ============================================================
 -- Create and change objects
 -- ============================================================
 
--- MANUAL: TABLE public.customer changed: changing tables is not supported yet.
--- Old definition:
---     CREATE TABLE public.customer (
---         customer_id integer NOT NULL,
---         name character varying(40) NOT NULL,
---         email character varying(80),
---         status character(1) DEFAULT 'A'::bpchar NOT NULL,
---         notes text,
---         legacy_code character(4),
---         CONSTRAINT customer_status_chk CHECK (((status = 'A'::bpchar) OR (status = 'I'::bpchar)))
---     );
--- New definition:
---     CREATE TABLE public.customer (
---         customer_id integer NOT NULL,
---         name character varying(80) NOT NULL,
---         email character varying(80) NOT NULL,
---         status character(1) DEFAULT 'I'::bpchar NOT NULL,
---         notes text,
---         CONSTRAINT customer_status_chk CHECK (((status = 'A'::bpchar) OR (status = 'I'::bpchar) OR (status = 'D'::bpchar)))
---     );
+-- Change TABLE public.customer
+-- WARNING: name changes type from character varying(40) to character varying(80).
+-- This can rewrite the table, and fails if a value does not convert or if a view or rule uses the column.
+ALTER TABLE public.customer ALTER COLUMN name TYPE character varying(80) USING name::character varying(80);
+-- WARNING: setting NOT NULL on email fails if the column has NULL values.
+ALTER TABLE public.customer ALTER COLUMN email SET NOT NULL;
+ALTER TABLE public.customer ALTER COLUMN status SET DEFAULT 'I'::bpchar;
 
--- MANUAL: TABLE public.invoice changed: changing tables is not supported yet.
--- Old definition:
---     CREATE TABLE public.invoice (
---         invoice_id bigint NOT NULL,
---         customer_id integer NOT NULL,
---         amount integer DEFAULT 0 NOT NULL,
---         issued date NOT NULL
---     );
--- New definition:
---     CREATE TABLE public.invoice (
---         invoice_id bigint NOT NULL,
---         customer_id integer NOT NULL,
---         amount bigint NOT NULL,
---         issued date NOT NULL,
---         paid_on date
---     );
+-- Re-create CHECK CONSTRAINT customer_status_chk on public.customer
+ALTER TABLE public.customer
+    ADD CONSTRAINT customer_status_chk CHECK (((status = 'A'::bpchar) OR (status = 'I'::bpchar) OR (status = 'D'::bpchar)));
+
+-- Change TABLE public.invoice
+ALTER TABLE public.invoice ADD COLUMN paid_on date;
+ALTER TABLE public.invoice ALTER COLUMN amount DROP DEFAULT;
+-- WARNING: amount changes type from integer to bigint.
+-- This can rewrite the table, and fails if a value does not convert or if a view or rule uses the column.
+ALTER TABLE public.invoice ALTER COLUMN amount TYPE bigint USING amount::bigint;
 
 -- Add INDEX public.customer_email_idx
 CREATE UNIQUE INDEX customer_email_idx ON public.customer USING btree (email);
@@ -79,8 +63,11 @@ ALTER TABLE ONLY public.invoice
     ADD CONSTRAINT invoice_customer_fkey FOREIGN KEY (customer_id) REFERENCES public.customer(customer_id) ON DELETE CASCADE;
 
 -- ============================================================
--- DESTRUCTIVE: drop removed tables, sequences, routines, types, schemas and extensions
+-- DESTRUCTIVE: drop removed columns, tables, sequences, routines, types, schemas and extensions
 -- ============================================================
 
 -- Drop TABLE public.obsolete (removed)
 DROP TABLE IF EXISTS public.obsolete;
+
+-- Drop COLUMN legacy_code from TABLE public.customer (removed)
+ALTER TABLE IF EXISTS public.customer DROP COLUMN IF EXISTS legacy_code;

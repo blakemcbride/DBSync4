@@ -20,60 +20,29 @@ SET default_table_access_method = heap;
 -- Drop objects that were removed or are re-created below
 -- ============================================================
 
--- Drop COMMENT on COLUMN login_user.user_banned in schema public (removed)
-COMMENT ON COLUMN public.login_user.user_banned IS NULL;
+-- Drop CHECK CONSTRAINT login_user_banned_chk on public.login_user (removed)
+ALTER TABLE IF EXISTS public.login_user DROP CONSTRAINT IF EXISTS login_user_banned_chk;
 
 -- ============================================================
 -- Create and change objects
 -- ============================================================
 
--- MANUAL: TABLE public.login_user changed: changing tables is not supported yet.
--- Old definition:
---     CREATE TABLE public.login_user (
---         user_id bigint NOT NULL,
---         user_password character(80) NOT NULL,
---         user_fname character varying(20) NOT NULL,
---         user_lname character varying(20) NOT NULL,
---         email_address character varying(80) NOT NULL,
---         birth_date integer NOT NULL,
---         sex character(1) DEFAULT 'U'::bpchar NOT NULL,
---         when_added timestamp without time zone NOT NULL,
---         when_authorized timestamp without time zone,
---         administrator character(1) DEFAULT 'N'::bpchar NOT NULL,
---         current_uuid character(36),
---         uuid_last_used timestamp without time zone,
---         new_email character varying(80),
---         new_password character(80),
---         user_banned character(1) DEFAULT 'N'::bpchar NOT NULL,
---         CONSTRAINT login_user_admin_chk CHECK (((administrator = 'N'::bpchar) OR (administrator = 'Y'::bpchar))),
---         CONSTRAINT login_user_banned_chk CHECK (((user_banned = 'Y'::bpchar) OR (user_banned = 'N'::bpchar))),
---         CONSTRAINT login_user_sex_chk CHECK (((sex = 'U'::bpchar) OR (sex = 'M'::bpchar) OR (sex = 'F'::bpchar)))
---     );
--- New definition:
---     CREATE TABLE public.login_user (
---         user_id bigint NOT NULL,
---         user_password character(80) NOT NULL,
---         user_fname character varying(20) NOT NULL,
---         user_lname character varying(20) NOT NULL,
---         email_address character varying(80) NOT NULL,
---         birth_date integer NOT NULL,
---         sex character(1) DEFAULT 'U'::bpchar NOT NULL,
---         when_added timestamp without time zone NOT NULL,
---         when_authorized timestamp without time zone,
---         administrator character(1) DEFAULT 'N'::bpchar NOT NULL,
---         current_uuid character(36),
---         uuid_last_used timestamp without time zone,
---         new_email character varying(80),
---         new_password character(80),
---         record_change_date timestamp without time zone NOT NULL,
---         record_change_type character(1) NOT NULL,
---         record_user_id bigint NOT NULL,
---         user_status character(1) DEFAULT 'A'::bpchar NOT NULL,
---         CONSTRAINT login_rct_chk CHECK (((record_change_type = 'N'::bpchar) OR (record_change_type = 'M'::bpchar) OR (record_change_type = 'D'::bpchar))),
---         CONSTRAINT login_user_admin_chk CHECK (((administrator = 'N'::bpchar) OR (administrator = 'Y'::bpchar))),
---         CONSTRAINT login_user_sex_chk CHECK (((sex = 'U'::bpchar) OR (sex = 'M'::bpchar) OR (sex = 'F'::bpchar))),
---         CONSTRAINT login_user_status_chk CHECK (((user_status = 'A'::bpchar) OR (user_status = 'D'::bpchar) OR (user_status = 'B'::bpchar)))
---     );
+-- Change TABLE public.login_user
+-- WARNING: record_change_date is NOT NULL and has no default, so adding it fails if the table has rows.
+ALTER TABLE public.login_user ADD COLUMN record_change_date timestamp without time zone NOT NULL;
+-- WARNING: record_change_type is NOT NULL and has no default, so adding it fails if the table has rows.
+ALTER TABLE public.login_user ADD COLUMN record_change_type character(1) NOT NULL;
+-- WARNING: record_user_id is NOT NULL and has no default, so adding it fails if the table has rows.
+ALTER TABLE public.login_user ADD COLUMN record_user_id bigint NOT NULL;
+ALTER TABLE public.login_user ADD COLUMN user_status character(1) DEFAULT 'A'::bpchar NOT NULL;
+
+-- Add CHECK CONSTRAINT login_rct_chk on public.login_user
+ALTER TABLE public.login_user
+    ADD CONSTRAINT login_rct_chk CHECK (((record_change_type = 'N'::bpchar) OR (record_change_type = 'M'::bpchar) OR (record_change_type = 'D'::bpchar)));
+
+-- Add CHECK CONSTRAINT login_user_status_chk on public.login_user
+ALTER TABLE public.login_user
+    ADD CONSTRAINT login_user_status_chk CHECK (((user_status = 'A'::bpchar) OR (user_status = 'D'::bpchar) OR (user_status = 'B'::bpchar)));
 
 -- Add COMMENT on COLUMN login_user.user_status in schema public
 COMMENT ON COLUMN public.login_user.user_status IS 'Active / Deleted / Banned';
@@ -136,3 +105,10 @@ ALTER TABLE ONLY public.login_user
 -- Add FK CONSTRAINT login_user_rech_user_fkey on public.login_user_h
 ALTER TABLE ONLY public.login_user_h
     ADD CONSTRAINT login_user_rech_user_fkey FOREIGN KEY (record_user_id) REFERENCES public.login_user(user_id);
+
+-- ============================================================
+-- DESTRUCTIVE: drop removed columns, tables, sequences, routines, types, schemas and extensions
+-- ============================================================
+
+-- Drop COLUMN user_banned from TABLE public.login_user (removed)
+ALTER TABLE IF EXISTS public.login_user DROP COLUMN IF EXISTS user_banned;

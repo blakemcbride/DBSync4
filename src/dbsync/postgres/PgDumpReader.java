@@ -25,6 +25,11 @@ import java.util.regex.Pattern;
  * the next header create that object.  Each header and its statements become one
  * {@link DumpEntry}.  SET statements and set_config calls are session settings,
  * not part of any object, and psql commands such as \restrict are skipped.
+ *
+ * <p>Tables are parsed into columns ({@link PgTableParser}), and each CHECK
+ * constraint written inside a table definition becomes a CHECK CONSTRAINT entry
+ * of its own, right after the table, with the table as its parent.  Entries are
+ * numbered in this final order.
  */
 public final class PgDumpReader implements DumpReader {
 
@@ -57,7 +62,7 @@ public final class PgDumpReader implements DumpReader {
 			if (piece instanceof Remark r) {
 				Matcher m = HEADER.matcher(r.text());
 				if (m.matches()) {
-					cur = new Builder(m.group(2), m.group(3), m.group(1), m.group(4), builders.size());
+					cur = new Builder(m.group(2), m.group(3), m.group(1), m.group(4));
 					builders.add(cur);
 				} else if (producer == null) {
 					Matcher p = PRODUCER.matcher(r.text());
@@ -77,9 +82,39 @@ public final class PgDumpReader implements DumpReader {
 			}
 		}
 		List<DumpEntry> entries = new ArrayList<>();
-		for (Builder b : builders)
-			entries.add(b.build());
+		for (Builder b : builders) {
+			DumpEntry e = canonicalName(b.build(entries.size()));
+			PgTableParser.Parsed table = e.kind().equals("TABLE") ? PgTableParser.parse(e.statements()) : null;
+			if (table == null) {
+				entries.add(e);
+				continue;
+			}
+			e = e.withTable(table.table());
+			entries.add(e);
+			for (PgTableParser.Check c : table.checks())
+				entries.add(new DumpEntry("CHECK CONSTRAINT", e.schema(), e.name() + " " + c.name(), e.owner(),
+						List.of(c.statement()), List.of(), PgSql.normalize(c.statement()), entries.size(), null,
+						e.key()));
+		}
 		return new Dump(source, producer, List.copyOf(settings), List.copyOf(entries));
+	}
+
+	/** Kinds that pg_dump names "table name" (since PostgreSQL 11; older versions use only the name). */
+	private static final Set<String> TABLE_PART_KINDS = Set.of("CONSTRAINT", "FK CONSTRAINT", "CHECK CONSTRAINT",
+			"TRIGGER", "POLICY", "RULE", "DEFAULT");
+
+	/**
+	 * Gives an entry the name a current pg_dump would: older versions name
+	 * constraints, triggers, policies, rules and defaults without their table, so
+	 * the same name can occur on many tables.
+	 */
+	private static DumpEntry canonicalName(DumpEntry e) throws DumpException {
+		if (!TABLE_PART_KINDS.contains(e.kind()))
+			return e;
+		PgSql.QName table = PgSql.owningTable(e);
+		if (table == null || e.name().startsWith(table.name() + " "))
+			return e;
+		return e.withName(table.name() + " " + e.name());
 	}
 
 	/** SET ... or SELECT pg_catalog.set_config(...): a session setting. */
@@ -100,13 +135,7 @@ public final class PgDumpReader implements DumpReader {
 
 	/** The statement with comments and layout removed: its tokens separated by single spaces. */
 	static String normalize(Statement s) {
-		StringBuilder sb = new StringBuilder();
-		for (Token t : s.tokens()) {
-			if (sb.length() > 0)
-				sb.append(' ');
-			sb.append(t.text());
-		}
-		return sb.toString();
+		return PgSql.normalize(s.tokens());
 	}
 
 	private static final class Builder {
@@ -114,17 +143,15 @@ public final class PgDumpReader implements DumpReader {
 		final String schema;
 		final String name;
 		final String owner;
-		final int position;
 		final List<String> statements = new ArrayList<>();
 		final List<String> ownerStatements = new ArrayList<>();
 		final StringBuilder normalized = new StringBuilder();
 
-		Builder(String kind, String schema, String name, String owner, int position) {
+		Builder(String kind, String schema, String name, String owner) {
 			this.kind = kind;
 			this.schema = schema;
 			this.name = name;
 			this.owner = owner;
-			this.position = position;
 		}
 
 		void add(Statement s) {
@@ -134,7 +161,7 @@ public final class PgDumpReader implements DumpReader {
 			normalized.append(normalize(s));
 		}
 
-		DumpEntry build() {
+		DumpEntry build(int position) {
 			return new DumpEntry(kind, schema, name, owner, List.copyOf(statements), List.copyOf(ownerStatements),
 					normalized.toString(), position);
 		}

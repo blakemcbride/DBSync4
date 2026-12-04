@@ -66,6 +66,22 @@ final class PgSql {
 		return quoteIdent(schema) + "." + quoteIdent(name);
 	}
 
+	/** Tokens with comments and layout removed: their texts separated by single spaces. */
+	static String normalize(List<Token> tokens) {
+		StringBuilder sb = new StringBuilder();
+		for (Token t : tokens) {
+			if (sb.length() > 0)
+				sb.append(' ');
+			sb.append(t.text());
+		}
+		return sb.toString();
+	}
+
+	/** SQL text with comments and layout removed. */
+	static String normalize(String sql) throws DumpException {
+		return normalize(PgLexer.tokens(sql));
+	}
+
 	/** The raw value of an identifier token: quotes removed, or folded to lower case if unquoted. */
 	static String identValue(Token t) {
 		if (t.kind() == Kind.QUOTED_IDENT) {
@@ -273,13 +289,53 @@ final class PgSql {
 	/** For ALTER TABLE ... ALTER COLUMN name ..., the column name; otherwise null. */
 	static String alteredColumn(DumpEntry e) throws DumpException {
 		String st = firstStatement(e);
-		if (st == null)
-			return null;
-		Cursor c = new Cursor(st);
-		if (alterTableTarget(c, e.schema()) == null || !c.words("ALTER"))
+		return st == null ? null : alteredColumn(st, e.schema());
+	}
+
+	/** For the statement ALTER TABLE ... ALTER COLUMN name ..., the column name; otherwise null. */
+	static String alteredColumn(String statement, String schema) throws DumpException {
+		Cursor c = new Cursor(statement);
+		if (alterTableTarget(c, schema) == null || !c.words("ALTER"))
 			return null;
 		c.words("COLUMN");
 		return c.ident();
+	}
+
+	/** For a SEQUENCE OWNED BY entry, the column that owns the sequence; otherwise null. */
+	static String ownedByColumn(DumpEntry e) throws DumpException {
+		String st = firstStatement(e);
+		if (!e.kind().equals("SEQUENCE OWNED BY") || st == null)
+			return null;
+		Cursor c = new Cursor(st);
+		if (!c.skipPast("BY"))
+			return null;
+		List<String> parts = c.dotted();
+		return parts == null || parts.size() < 2 ? null : parts.get(parts.size() - 1);
+	}
+
+	/**
+	 * The text of a statement from the first occurrence of the word outside
+	 * parentheses (or from just after it) to the end, without the final ";".
+	 * Returns null if the word does not occur or nothing follows it.
+	 */
+	static String clause(String statement, String word, boolean after) throws DumpException {
+		List<Token> t = PgLexer.tokens(statement);
+		int end = t.size();
+		if (end > 0 && t.get(end - 1).isPunct(";"))
+			end--;
+		int depth = 0;
+		for (int k = 0; k < end; k++) {
+			Token x = t.get(k);
+			if (x.isPunct("("))
+				depth++;
+			else if (x.isPunct(")"))
+				depth--;
+			else if (depth == 0 && x.is(word)) {
+				int from = after ? k + 1 : k;
+				return from < end ? statement.substring(t.get(from).start(), t.get(end - 1).end()) : null;
+			}
+		}
+		return null;
 	}
 
 	/** For CREATE ... TRIGGER/POLICY/RULE name, the name; otherwise null. */

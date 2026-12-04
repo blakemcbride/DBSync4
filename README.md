@@ -33,12 +33,14 @@ The script it generates has three sections:
 
 1. Drop objects that were removed, or that must be dropped and created again
 2. Create new objects and change existing ones
-3. DESTRUCTIVE: drop removed tables, sequences, functions, types, schemas and extensions
+3. DESTRUCTIVE: drop removed columns, tables, sequences, functions, types, schemas and extensions
 
 New objects are created with the new dump's own SQL, so any kind of object pg_dump writes is
-handled.  Indexes and foreign keys are only touched when they change.  Anything DBSync4 cannot do
-itself is written as a `-- MANUAL:` comment that shows the old and new definitions.  Changes to the
-columns of existing tables are MANUAL for now; handling them is the next step in the plan.
+handled.  Existing tables are changed column by column with `ALTER TABLE`.  Indexes and foreign keys
+are only touched when they change.  Statements that can fail on existing data, such as adding a
+`NOT NULL` column with no default or changing a column's type, get a `-- WARNING:` comment.
+Anything DBSync4 cannot do itself is written as a `-- MANUAL:` comment that shows the old and new
+definitions.
 
 Run ```test.sh``` to check the output against recorded results, and ```roundtrip.sh``` to apply
 each test patch to a throwaway PostgreSQL cluster and confirm that it produces the new schema.

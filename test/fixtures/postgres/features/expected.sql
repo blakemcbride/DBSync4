@@ -34,29 +34,9 @@ CREATE FUNCTION public.f_touch() RETURNS trigger
     LANGUAGE plpgsql
     AS $$ BEGIN NEW.created := now(); RETURN NEW; END; $$;
 
--- MANUAL: TABLE public.author changed: changing tables is not supported yet.
--- Old definition:
---     CREATE TABLE public.author (
---         author_id bigint NOT NULL,
---         lname character varying(40) NOT NULL,
---         fname character varying(40),
---         record_change_date timestamp without time zone NOT NULL,
---         record_change_type character(1) NOT NULL,
---         record_user_id bigint NOT NULL,
---         CONSTRAINT author_rct_chk CHECK (((record_change_type = 'N'::bpchar) OR (record_change_type = 'M'::bpchar) OR (record_change_type = 'D'::bpchar)))
---     );
--- New definition:
---     CREATE TABLE public.author (
---         author_id bigint NOT NULL,
---         lname character varying(40) NOT NULL,
---         fname character varying(40),
---         record_change_date timestamp without time zone NOT NULL,
---         record_change_type character(1) NOT NULL,
---         record_user_id bigint NOT NULL,
---         is_ok boolean DEFAULT false NOT NULL,
---         rating numeric(4,1),
---         CONSTRAINT author_rct_chk CHECK (((record_change_type = 'N'::bpchar) OR (record_change_type = 'M'::bpchar) OR (record_change_type = 'D'::bpchar)))
---     );
+-- Change TABLE public.author
+ALTER TABLE public.author ADD COLUMN is_ok boolean DEFAULT false NOT NULL;
+ALTER TABLE public.author ADD COLUMN rating numeric(4,1);
 
 -- Add TABLE public.f_widget
 CREATE TABLE public.f_widget (

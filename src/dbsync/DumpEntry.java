@@ -17,9 +17,34 @@ import java.util.List;
  * @param normalized      the statements in a form where only meaningful differences remain;
  *                        two entries are the same object definition when this text is equal
  * @param position        the entry's index in the dump, used to order the output
+ * @param table           for a table the reader could parse, its columns and options;
+ *                        otherwise null.  When both versions of a table have one, the
+ *                        diff compares these instead of the normalized text.
+ * @param parent          the key of the entry whose statements already create this
+ *                        object, such as the table for a constraint written inside the
+ *                        table definition; otherwise null
  */
 public record DumpEntry(String kind, String schema, String name, String owner,
-		List<String> statements, List<String> ownerStatements, String normalized, int position) {
+		List<String> statements, List<String> ownerStatements, String normalized, int position,
+		TableDef table, String parent) {
+
+	/** An entry that is not a parsed table and has no parent. */
+	public DumpEntry(String kind, String schema, String name, String owner, List<String> statements,
+			List<String> ownerStatements, String normalized, int position) {
+		this(kind, schema, name, owner, statements, ownerStatements, normalized, position, null, null);
+	}
+
+	/** The same entry with another name. */
+	public DumpEntry withName(String newName) {
+		return new DumpEntry(kind, schema, newName, owner, statements, ownerStatements, normalized, position, table,
+				parent);
+	}
+
+	/** The same entry with its table definition. */
+	public DumpEntry withTable(TableDef newTable) {
+		return new DumpEntry(kind, schema, name, owner, statements, ownerStatements, normalized, position, newTable,
+				parent);
+	}
 
 	/** The text that identifies this object across two dumps. */
 	public String key() {

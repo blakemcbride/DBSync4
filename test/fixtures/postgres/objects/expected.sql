@@ -224,7 +224,7 @@ ALTER TABLE ONLY public.item_note
 CREATE POLICY item_all ON public.item USING (active);
 
 -- ============================================================
--- DESTRUCTIVE: drop removed tables, sequences, routines, types, schemas and extensions
+-- DESTRUCTIVE: drop removed columns, tables, sequences, routines, types, schemas and extensions
 -- ============================================================
 
 -- Drop SEQUENCE public.unused_seq (removed)

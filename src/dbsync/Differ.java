@@ -8,7 +8,8 @@ import java.util.Map;
 /**
  * Compares two dumps object by object.  It knows nothing about any database:
  * objects are matched by {@link DumpEntry#key()} and compared by
- * {@link DumpEntry#normalized()}.
+ * {@link DumpEntry#normalized()}, except that two versions of a table that the
+ * reader parsed are compared column by column.
  */
 public final class Differ {
 
@@ -18,7 +19,8 @@ public final class Differ {
 	/**
 	 * Returns the differences: a DROP for each object only in the old dump (in old
 	 * order), then an ADD or REPLACE for each new object that is new or changed (in
-	 * new order).  Unchanged objects give nothing.
+	 * new order).  Unchanged objects give nothing, and neither do tables whose
+	 * columns differ only in order.
 	 */
 	public static List<Change> diff(Dump oldDump, Dump newDump) {
 		Map<String, DumpEntry> oldByKey = index(oldDump.entries());
@@ -32,7 +34,11 @@ public final class Differ {
 			DumpEntry newEntry = e.getValue();
 			if (oldEntry == null)
 				changes.add(Change.add(newEntry));
-			else if (!oldEntry.normalized().equals(newEntry.normalized()))
+			else if (oldEntry.table() != null && newEntry.table() != null) {
+				TableDiff table = TableDiff.of(oldEntry.table(), newEntry.table());
+				if (!table.isEmpty())
+					changes.add(Change.replace(oldEntry, newEntry, table));
+			} else if (!oldEntry.normalized().equals(newEntry.normalized()))
 				changes.add(Change.replace(oldEntry, newEntry));
 		}
 		return changes;

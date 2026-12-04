@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 DBSync4 reads two PostgreSQL schema dumps (`pg_dump --schema-only`), an old one and a new one, and prints a SQL script that changes the old schema into the new one. It is plain Java 17 with no dependencies and no build tool.
 
-The tool is being rebuilt by following `UpgradePlan.md`. Read the plan before changing the design. Milestones 1 and 2 are done. Changes to existing tables' columns are not handled yet (milestone 3); they come out as MANUAL comments.
+The tool is being rebuilt by following `UpgradePlan.md`. Read the plan before changing the design. Milestones 1–3 are done; milestone 4 (views over changed columns, enum values, the transaction wrapper) is next.
 
 ## Build, run, test
 
@@ -25,7 +25,7 @@ test/make-fixtures.sh                             # rebuild the fixtures that pg
   - loads `old.sql` into a throwaway cluster;
   - applies the patch, stopping at the first error;
   - dumps the result and compares it with a dump of `new.sql`, ignoring column order.
-- **Round-trip status:** `objects` passes. The other four cases fail only because table columns change, which is milestone 3.
+- **Round-trip status:** all six cases pass.
 - **Requirements:** `initdb`, `pg_ctl`, `psql` and `pg_dump` must be on PATH, or `PG_BIN` must point to their directory.
   - The cluster (`test/lib.sh`) uses only a Unix socket in a temporary directory, with no TCP, and is deleted on exit.
   - Set `TMPDIR` to choose where that directory goes.
@@ -41,6 +41,7 @@ Each case in `test/fixtures/postgres/<case>/` has `old.sql`, `new.sql`, `expecte
   - `features`
   - `alter-columns`
   - `objects`, which covers every kind of object except changes to table columns
+  - `tables`, which covers changes to table columns
 
   Edit the source `.sql` files, not the generated dumps. Then run `test/make-fixtures.sh` and `./test.sh --update`.
 - Dumps are made with `--restrict-key=dbsync`, so the same schema always gives the same file.
@@ -54,6 +55,8 @@ Each case in `test/fixtures/postgres/<case>/` has `old.sql`, `new.sql`, `expecte
   - Each `DumpEntry` holds the kind, schema, name, the verbatim statements, the owner statements (kept apart), the `normalized` text and the position in the dump.
   - Files are read and written as ISO-8859-1, so every byte passes through unchanged (`DumpReader.CHARSET`).
 - **`Differ`:** matches entries by `key()`, which is (kind, schema, name), and compares their `normalized` text. It returns `Change`s: ADD, DROP and REPLACE.
+  - When both versions of an entry have a `TableDef` (`DumpEntry.table`), it compares them column by column instead (`TableDiff`), so column order alone is not a change.
+  - `TableDef` and `ColumnDef` hold their parts as `Sql`: the text as written, plus a normalized form used for comparison.
 
 **PostgreSQL code in `dbsync/postgres/`:**
 
@@ -62,12 +65,15 @@ Each case in `test/fixtures/postgres/<case>/` has `old.sql`, `new.sql`, `expecte
   - Splits the dump at pg_dump's `-- Name: X; Type: T; Schema: S; Owner: O` headers. Each header and the statements after it make one entry.
   - Collects `SET` and `set_config` statements as settings, and keeps `ALTER ... OWNER TO` statements apart.
   - Builds the normalized text by joining the tokens with single spaces.
+  - Parses each table with `PgTableParser`. Every CHECK constraint inside a `CREATE TABLE` becomes a CHECK CONSTRAINT entry of its own, right after the table, with the table as its `parent`.
+  - Renames constraints, triggers, policies, rules and defaults from pre-11 dumps to the current `"table name"`.
   - Rejects dumps that contain data or have no headers.
+- **`PgTableParser`:** reads pg_dump's `CREATE TABLE` into columns (type, collation, default, not-null, generated, other), table options and extra statements. It returns null for typed tables, `PARTITION OF` and foreign tables.
 - **`PgSql`:** quotes identifiers, and reads names out of statements: the table an object belongs to, the table a foreign key references, constraint and column names, and a function's RETURNS clause.
 - **`PgScriptWriter`:** turns changes into actions in three phases.
   1. **Drops:** in reverse order of the old dump.
   2. **Creates and changes:** in the order of the new dump. pg_dump's order already puts dependencies first.
-  3. **DESTRUCTIVE drops:** tables, sequences, routines, types, schemas and extensions.
+  3. **DESTRUCTIVE drops:** columns, tables, sequences, routines, types, schemas and extensions.
 
   How each change is written:
   - **New objects** are copied verbatim from the new dump.
@@ -76,7 +82,9 @@ Each case in `test/fixtures/postgres/<case>/` has `old.sql`, `new.sql`, `expecte
     - Sequences use `ALTER SEQUENCE`.
     - Defaults and comments are written again.
     - Anything with a known DROP form is dropped and created again.
-    - Tables, types, schemas and extensions get MANUAL comments.
+    - Tables are changed column by column with `ALTER TABLE`; removed columns are dropped in the DESTRUCTIVE section. A new serial or identity column is added together with its default or identity. Changes that a partition's parent already makes are not repeated for the partition.
+    - Identity columns use `SET GENERATED` and `SET` for each option.
+    - Table options, types, schemas and extensions get MANUAL comments.
   - **Objects of a removed table** (its constraints, indexes, triggers, defaults and owned sequences) are not dropped separately.
   - **Comments** go with their object.
   - **Foreign keys** that did not change are dropped and created again only when a key they reference (a PK, a UNIQUE constraint or a unique index) is.
@@ -84,6 +92,7 @@ Each case in `test/fixtures/postgres/<case>/` has `old.sql`, `new.sql`, `expecte
 
 ## Gotchas
 
-- `DumpEntry.name` is pg_dump's tag, not SQL. Constraints, triggers, policies, rules and defaults are named `"table name"`, functions `"f(argtypes)"`, and comments and ACLs `"KIND target"`. When generating SQL, read names from the statement (`PgSql`) and quote them with `PgSql.quoteIdent`.
+- `DumpEntry.name` is pg_dump's tag, not SQL. Constraints, triggers, policies, rules and defaults are named `"table name"` with raw names (and a table name may contain spaces), functions `"f(argtypes)"`, and comments and ACLs `"KIND target"` with *quoted* identifiers, such as `COLUMN "Mixed Case"."Col A"`. When generating SQL, read names from the statement (`PgSql`) and quote them with `PgSql.quoteIdent`.
+- A partition repeats its parent's columns, not-null constraints and CHECK constraints, and PostgreSQL applies a parent's changes to them. An inheritance child lists only its own columns.
 - Generated drops use `IF EXISTS`, and they are fully qualified, because modern dumps set `search_path` to `''`.
 - The writer must never print anything to stdout except the patch.

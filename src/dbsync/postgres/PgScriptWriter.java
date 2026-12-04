@@ -1,20 +1,27 @@
 package dbsync.postgres;
 
 import dbsync.Change;
+import dbsync.ColumnDef;
+import dbsync.Differ;
 import dbsync.Dump;
 import dbsync.DumpEntry;
 import dbsync.DumpException;
-import dbsync.Differ;
 import dbsync.ScriptWriter;
+import dbsync.Sql;
+import dbsync.TableDiff;
+import dbsync.TableDiff.ColumnChange;
+import dbsync.postgres.PgLexer.Token;
 import dbsync.postgres.PgSql.QName;
 
 import java.io.PrintStream;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 
@@ -22,6 +29,7 @@ import java.util.Set;
  * Writes a PostgreSQL patch script.  New objects are created with the new dump's
  * own statements; removed objects are dropped; changed objects are changed in
  * place where PostgreSQL allows it and otherwise dropped and created again.
+ * Tables are changed column by column with ALTER TABLE.
  *
  * <p>The script has three sections:
  * <ol>
@@ -29,8 +37,8 @@ import java.util.Set;
  *     of the old dump, so that an object is dropped before what it depends on.</li>
  * <li>Creates and changes, in the order of the new dump, which pg_dump arranges so
  *     that every object comes after what it depends on.</li>
- * <li>DESTRUCTIVE drops of removed tables, sequences, routines, types, schemas and
- *     extensions, in reverse order of the old dump.</li>
+ * <li>DESTRUCTIVE drops of removed columns, tables, sequences, routines, types,
+ *     schemas and extensions, in reverse order of the old dump.</li>
  * </ol>
  *
  * <p>Objects that belong to a removed table (its indexes, constraints, triggers,
@@ -54,7 +62,7 @@ public final class PgScriptWriter implements ScriptWriter {
 	private enum Phase {
 		DROP("Drop objects that were removed or are re-created below"),
 		CREATE("Create and change objects"),
-		DESTRUCTIVE("DESTRUCTIVE: drop removed tables, sequences, routines, types, schemas and extensions");
+		DESTRUCTIVE("DESTRUCTIVE: drop removed columns, tables, sequences, routines, types, schemas and extensions");
 
 		final String title;
 
@@ -71,6 +79,10 @@ public final class PgScriptWriter implements ScriptWriter {
 	private record Action(Phase phase, int position, int order, String text) {
 	}
 
+	/** What a new column of an existing table takes from other entries: a clause, and objects to create first. */
+	private record ColumnExtra(String clause, List<DumpEntry> before) {
+	}
+
 	private static final Set<String> DESTRUCTIVE_KINDS = Set.of("TABLE", "FOREIGN TABLE", "SEQUENCE", "TYPE",
 			"DOMAIN", "FUNCTION", "PROCEDURE", "AGGREGATE", "SCHEMA", "EXTENSION");
 	private static final Set<String> ATTACHMENT_KINDS = Set.of("COMMENT", "SECURITY LABEL", "ACL");
@@ -83,6 +95,9 @@ public final class PgScriptWriter implements ScriptWriter {
 			"TEXT SEARCH CONFIGURATION", "TEXT SEARCH DICTIONARY", "TEXT SEARCH PARSER", "TEXT SEARCH TEMPLATE");
 	private static final Set<String> SCHEMALESS_DROP_KINDS = Set.of("SCHEMA", "EXTENSION", "EVENT TRIGGER",
 			"PUBLICATION", "SUBSCRIPTION", "SERVER", "FOREIGN DATA WRAPPER", "ACCESS METHOD");
+	/** Words that start an option in an identity column's sequence options. */
+	private static final Set<String> SEQUENCE_OPTION_WORDS = Set.of("START", "INCREMENT", "MINVALUE", "MAXVALUE",
+			"CACHE", "CYCLE", "NO", "AS", "SEQUENCE", "LOGGED", "UNLOGGED", "RESTART", "OWNED");
 
 	private static final class Plan {
 
@@ -92,10 +107,21 @@ public final class PgScriptWriter implements ScriptWriter {
 		private final Map<String, DumpEntry> oldByKey;
 		private final Map<String, DumpEntry> newByKey;
 		private final Set<String> removedKeys = new HashSet<>();
+		private final Set<String> addedKeys = new HashSet<>();
+		private final Set<String> changedKeys = new HashSet<>();
 		private final Set<QName> removedRelations = new HashSet<>();
 		private final Map<QName, QName> sequenceOwners = new HashMap<>();
 		private final Map<Change, Mode> modes = new IdentityHashMap<>();
 		private final Set<String> handledAttachments = new HashSet<>();
+		/** Partitions attached to the same parent in both dumps, mapped to that parent. */
+		private final Map<QName, QName> partitionParents = new HashMap<>();
+		private final Map<QName, TableDiff> tableDiffs = new HashMap<>();
+		/** Keys of comments on columns that are dropped; the comment goes with the column. */
+		private final Set<String> droppedColumnComments = new HashSet<>();
+		/** Keyed by {@link #columnKey}. */
+		private final Map<String, ColumnExtra> columnExtras = new HashMap<>();
+		/** Keys of new entries that a table change already creates. */
+		private final Set<String> consumed = new HashSet<>();
 		private final List<Action> actions = new ArrayList<>();
 
 		Plan(Dump oldDump, Dump newDump, List<Change> changes) throws DumpException {
@@ -105,13 +131,24 @@ public final class PgScriptWriter implements ScriptWriter {
 			oldByKey = Differ.index(oldDump.entries());
 			newByKey = Differ.index(newDump.entries());
 
-			for (Change c : changes)
+			for (Change c : changes) {
+				changedKeys.add(c.entry().key());
+				if (c.type() == Change.Type.ADD)
+					addedKeys.add(c.newEntry().key());
 				if (c.type() == Change.Type.DROP) {
 					DumpEntry o = c.oldEntry();
 					removedKeys.add(o.key());
 					if (RELATION_KINDS.contains(o.kind()))
 						removedRelations.add(new QName(o.schema(), o.name()));
 				}
+				if (c.table() != null) {
+					DumpEntry n = c.newEntry();
+					tableDiffs.put(new QName(n.schema(), n.name()), c.table());
+					for (ColumnDef d : c.table().dropped())
+						droppedColumnComments.add(DumpEntry.key("COMMENT", n.schema(),
+								"COLUMN " + PgSql.quoteIdent(n.name()) + "." + PgSql.quoteIdent(d.name())));
+				}
+			}
 			for (DumpEntry e : oldDump.entries()) {
 				QName seq = PgSql.ownedSequence(e);
 				if (seq == null && PgSql.isIdentity(e))
@@ -120,9 +157,14 @@ public final class PgScriptWriter implements ScriptWriter {
 				if (seq != null && table != null)
 					sequenceOwners.put(seq, table);
 			}
+			Map<QName, QName> oldParents = partitionParents(oldDump);
+			for (Map.Entry<QName, QName> e : partitionParents(newDump).entrySet())
+				if (e.getValue().equals(oldParents.get(e.getKey())))
+					partitionParents.put(e.getKey(), e.getValue());
 			for (Change c : changes)
-				if (c.type() == Change.Type.REPLACE)
+				if (c.type() == Change.Type.REPLACE && c.table() == null)
 					modes.put(c, mode(c.oldEntry(), c.newEntry()));
+			planAddedColumns();
 
 			List<DumpEntry[]> keyDependents = foreignKeysToRecreate();
 
@@ -143,19 +185,27 @@ public final class PgScriptWriter implements ScriptWriter {
 
 			for (Change c : changes) {
 				DumpEntry e = c.entry();
-				if (e.kind().equals("ACL"))
+				if (e.kind().equals("ACL") || consumed.contains(e.key()))
 					continue;
 				if (ATTACHMENT_KINDS.contains(e.kind()) && handledAttachments.contains(e.key()))
+					continue;
+				// Created by the CREATE TABLE of its parent.
+				if (c.type() == Change.Type.ADD && e.parent() != null && addedKeys.contains(e.parent()))
+					continue;
+				if (madeByPartitionParent(e))
 					continue;
 				switch (c.type()) {
 					case ADD -> create(c.newEntry());
 					case DROP -> drop(c.oldEntry());
 					case REPLACE -> {
-						switch (modes.get(c)) {
-							case IN_PLACE -> changeInPlace(c.newEntry());
-							case RECREATE -> recreate(c.oldEntry(), c.newEntry(), "changed; re-created below");
-							case MANUAL -> manual(c.oldEntry(), c.newEntry(), manualReason(c.newEntry()));
-						}
+						if (c.table() != null)
+							changeTable(c.oldEntry(), c.newEntry(), c.table());
+						else
+							switch (modes.get(c)) {
+								case IN_PLACE -> changeInPlace(c.newEntry());
+								case RECREATE -> recreate(c.oldEntry(), c.newEntry(), "changed; re-created below");
+								case MANUAL -> manual(c.oldEntry(), c.newEntry(), manualReason(c.newEntry()));
+							}
 					}
 				}
 			}
@@ -163,7 +213,7 @@ public final class PgScriptWriter implements ScriptWriter {
 				recreate(pair[0], pair[1], "re-created below because a key it references is re-created");
 		}
 
-		/** Decides how a changed object is brought up to date. */
+		/** Decides how a changed object other than a parsed table is brought up to date. */
 		private Mode mode(DumpEntry o, DumpEntry n) throws DumpException {
 			switch (n.kind()) {
 				case "TABLE", "FOREIGN TABLE", "TYPE", "DOMAIN", "SCHEMA", "EXTENSION", "ACL":
@@ -173,7 +223,9 @@ public final class PgScriptWriter implements ScriptWriter {
 						return inPlaceSql(n) != null ? Mode.IN_PLACE : Mode.MANUAL;
 					return dropSql(o) != null ? Mode.RECREATE : Mode.MANUAL;
 				case "SEQUENCE":
-					return !PgSql.isIdentity(n) && inPlaceSql(n) != null ? Mode.IN_PLACE : Mode.MANUAL;
+					if (PgSql.isIdentity(o) != PgSql.isIdentity(n))
+						return Mode.MANUAL;
+					return inPlaceSql(n) != null ? Mode.IN_PLACE : Mode.MANUAL;
 				case "DEFAULT", "SEQUENCE OWNED BY", "COMMENT", "SECURITY LABEL", "ROW SECURITY":
 					return Mode.IN_PLACE;
 				default:
@@ -183,10 +235,103 @@ public final class PgScriptWriter implements ScriptWriter {
 
 		private static String manualReason(DumpEntry n) {
 			return switch (n.kind()) {
-				case "TABLE", "FOREIGN TABLE" -> "changing tables is not supported yet";
-				case "SEQUENCE" -> "identity columns are changed with their table";
+				case "TABLE" -> "DBSync4 cannot compare this form of table definition";
+				case "SEQUENCE" -> "DBSync4 cannot change this sequence in place";
 				default -> "DBSync4 does not change this kind of object; change it by hand";
 			};
+		}
+
+		/** Partitions mapped to their parents, from the dump's TABLE ATTACH entries. */
+		private static Map<QName, QName> partitionParents(Dump dump) throws DumpException {
+			Map<QName, QName> map = new HashMap<>();
+			for (DumpEntry e : dump.entries())
+				if (e.kind().equals("TABLE ATTACH")) {
+					QName parent = PgSql.owningTable(e);
+					QName child = attachedChild(e);
+					if (parent != null && child != null)
+						map.put(child, parent);
+				}
+			return map;
+		}
+
+		/**
+		 * True for a CHECK constraint on a partition that the same change to the
+		 * partition's parent already makes: PostgreSQL adds and drops a parent's
+		 * CHECK constraints on its partitions too.
+		 */
+		private boolean madeByPartitionParent(DumpEntry e) throws DumpException {
+			if (!e.kind().equals("CHECK CONSTRAINT"))
+				return false;
+			QName table = PgSql.owningTable(e);
+			QName parent = table == null ? null : partitionParents.get(table);
+			if (parent == null || !e.name().startsWith(table.name() + " "))
+				return false;
+			String name = e.name().substring(table.name().length() + 1);
+			return changedKeys.contains(DumpEntry.key("CHECK CONSTRAINT", parent.schema(), parent.name() + " " + name));
+		}
+
+		private static String columnKey(QName table, String column) {
+			return table.schema() + '\u0001' + table.name() + '\u0001' + column;
+		}
+
+		/**
+		 * A new identity or serial column of an existing table is added in one
+		 * statement, with its identity or its default, so that existing rows get
+		 * values.  pg_dump writes these apart from the column: the identity as an
+		 * ALTER TABLE in a SEQUENCE entry, and a serial's default in a DEFAULT
+		 * entry that follows its sequence.  Those entries are then not created on
+		 * their own, and a new sequence that the default uses is created just
+		 * before the column.
+		 */
+		private void planAddedColumns() throws DumpException {
+			Map<String, DumpEntry> identities = new HashMap<>();
+			Map<String, DumpEntry> ownedBy = new HashMap<>();
+			for (DumpEntry e : newDump.entries()) {
+				QName table = PgSql.owningTable(e);
+				if (table == null)
+					continue;
+				String column = PgSql.isIdentity(e) ? PgSql.alteredColumn(e) : PgSql.ownedByColumn(e);
+				if (column == null)
+					continue;
+				(e.kind().equals("SEQUENCE") ? identities : ownedBy).put(columnKey(table, column), e);
+			}
+			for (Change c : changes) {
+				if (c.table() == null)
+					continue;
+				DumpEntry n = c.newEntry();
+				QName table = new QName(n.schema(), n.name());
+				if (partitionParents.containsKey(table))
+					continue;
+				for (ColumnDef col : c.table().added()) {
+					String key = columnKey(table, col.name());
+					DumpEntry identity = identities.get(key);
+					if (identity != null && addedKeys.contains(identity.key())) {
+						String clause = PgSql.clause(PgSql.firstStatement(identity), "GENERATED", false);
+						if (clause != null) {
+							consumed.add(identity.key());
+							columnExtras.put(key, new ColumnExtra(" " + clause, List.of()));
+						}
+						continue;
+					}
+					DumpEntry dflt = newByKey.get(DumpEntry.key("DEFAULT", n.schema(), n.name() + " " + col.name()));
+					DumpEntry owned = ownedBy.get(key);
+					if (dflt == null || owned == null || !addedKeys.contains(dflt.key()))
+						continue;
+					String expr = PgSql.clause(PgSql.firstStatement(dflt), "DEFAULT", true);
+					if (expr == null)
+						continue;
+					List<DumpEntry> before = new ArrayList<>();
+					QName seq = PgSql.ownedSequence(owned);
+					DumpEntry seqEntry = seq == null ? null
+							: newByKey.get(DumpEntry.key("SEQUENCE", seq.schema(), seq.name()));
+					if (seqEntry != null && addedKeys.contains(seqEntry.key()) && seqEntry.position() > n.position()) {
+						before.add(seqEntry);
+						consumed.add(seqEntry.key());
+					}
+					consumed.add(dflt.key());
+					columnExtras.put(key, new ColumnExtra(" DEFAULT " + expr, List.copyOf(before)));
+				}
+			}
 		}
 
 		/**
@@ -220,8 +365,29 @@ public final class PgScriptWriter implements ScriptWriter {
 			return pairs;
 		}
 
+		/**
+		 * For an entry named "table name" (a constraint, trigger and so on), the
+		 * table part of the name, read from the statement because table names may
+		 * contain spaces; otherwise null.
+		 */
+		private static String tablePart(DumpEntry e) throws DumpException {
+			if (!TABLE_PART_KINDS.contains(e.kind()))
+				return null;
+			QName table = PgSql.owningTable(e);
+			if (table != null && e.name().startsWith(table.name() + " "))
+				return table.name();
+			int sp = e.name().indexOf(' ');
+			return sp > 0 ? e.name().substring(0, sp) : null;
+		}
+
+		/** An object name as pg_dump writes it in a comment's name: quoted, with any argument list kept. */
+		private static String quotedName(String name) {
+			int paren = name.indexOf('(');
+			return paren < 0 ? PgSql.quoteIdent(name) : PgSql.quoteIdent(name.substring(0, paren)) + name.substring(paren);
+		}
+
 		/** The comments, security labels and grants that belong to an object. */
-		private static List<DumpEntry> attachments(DumpEntry x, Dump dump) {
+		private static List<DumpEntry> attachments(DumpEntry x, Dump dump) throws DumpException {
 			List<DumpEntry> found = new ArrayList<>();
 			if (ATTACHMENT_KINDS.contains(x.kind()))
 				return found;
@@ -229,22 +395,19 @@ public final class PgScriptWriter implements ScriptWriter {
 			String columnPrefix = null;
 			String onSuffix = null;
 			String n = x.name();
-			switch (x.kind()) {
-				case "CONSTRAINT", "FK CONSTRAINT", "CHECK CONSTRAINT", "TRIGGER", "POLICY", "RULE" -> {
-					int sp = n.indexOf(' ');
-					if (sp > 0) {
-						String word = x.kind().endsWith("CONSTRAINT") ? "CONSTRAINT" : x.kind();
-						names.add(word + " " + n.substring(sp + 1) + " ON " + n.substring(0, sp));
-					}
-				}
-				case "TABLE", "VIEW", "MATERIALIZED VIEW", "FOREIGN TABLE" -> {
-					names.add(x.kind() + " " + n);
-					names.add("TABLE " + n);
-					columnPrefix = "COLUMN " + n + ".";
-					onSuffix = " ON " + n;
-				}
-				default -> names.add(x.kind() + " " + n);
-			}
+			String table = tablePart(x);
+			if (table != null && !x.kind().equals("DEFAULT")) {
+				String word = x.kind().endsWith("CONSTRAINT") ? "CONSTRAINT" : x.kind();
+				names.add(word + " " + PgSql.quoteIdent(n.substring(table.length() + 1)) + " ON "
+						+ PgSql.quoteIdent(table));
+			} else if (RELATION_KINDS.contains(x.kind())) {
+				String q = PgSql.quoteIdent(n);
+				names.add(x.kind() + " " + q);
+				names.add("TABLE " + q);
+				columnPrefix = "COLUMN " + q + ".";
+				onSuffix = " ON " + q;
+			} else if (table == null)
+				names.add(x.kind() + " " + quotedName(n));
 			for (DumpEntry e : dump.entries()) {
 				if (!ATTACHMENT_KINDS.contains(e.kind()) || !e.schema().equals(x.schema()))
 					continue;
@@ -256,13 +419,15 @@ public final class PgScriptWriter implements ScriptWriter {
 			return found;
 		}
 
-		private void markAttachments(DumpEntry x, Dump dump) {
+		private void markAttachments(DumpEntry x, Dump dump) throws DumpException {
 			for (DumpEntry a : attachments(x, dump))
 				handledAttachments.add(a.key());
 		}
 
-		/** True if the object goes away with a table, sequence or index that is itself dropped. */
+		/** True if the object goes away with a table, column, sequence or index that is itself dropped. */
 		private boolean goesWithParent(DumpEntry o) throws DumpException {
+			if (droppedColumnComments.contains(o.key()))
+				return true;
 			QName table = PgSql.owningTable(o);
 			if (table != null && removedRelations.contains(table))
 				return true;
@@ -388,7 +553,7 @@ public final class PgScriptWriter implements ScriptWriter {
 		}
 
 		/** The SQL that changes an existing object into the new definition, or null if there is none. */
-		private static String inPlaceSql(DumpEntry n) {
+		private static String inPlaceSql(DumpEntry n) throws DumpException {
 			List<String> st = n.statements();
 			if (st.isEmpty())
 				return null;
@@ -403,6 +568,8 @@ public final class PgScriptWriter implements ScriptWriter {
 					return String.join("\n", out);
 				}
 				case "SEQUENCE": {
+					if (PgSql.isIdentity(n))
+						return identitySql(st.get(0));
 					String first = st.get(0);
 					if (!first.startsWith("CREATE SEQUENCE ") || st.size() != 1)
 						return null;
@@ -413,7 +580,57 @@ public final class PgScriptWriter implements ScriptWriter {
 			}
 		}
 
-		private void create(DumpEntry n) {
+		/**
+		 * Turns pg_dump's "ALTER TABLE t ALTER COLUMN c ADD GENERATED ... AS IDENTITY
+		 * (options)" into the statement that changes an existing identity to match:
+		 * SET GENERATED and SET for each option.  The sequence keeps its current
+		 * value.  Returns null if the statement has another form.
+		 */
+		private static String identitySql(String st) throws DumpException {
+			List<Token> t = PgLexer.tokens(st);
+			int add = -1;
+			for (int k = 0; k + 1 < t.size() && add < 0; k++)
+				if (t.get(k).is("ADD") && t.get(k + 1).is("GENERATED"))
+					add = k;
+			if (add < 0)
+				return null;
+			int k = add + 2;
+			String when;
+			if (k < t.size() && t.get(k).is("ALWAYS")) {
+				when = "ALWAYS";
+				k++;
+			} else if (k + 1 < t.size() && t.get(k).is("BY") && t.get(k + 1).is("DEFAULT")) {
+				when = "BY DEFAULT";
+				k += 2;
+			} else
+				return null;
+			if (k + 1 >= t.size() || !t.get(k).is("AS") || !t.get(k + 1).is("IDENTITY"))
+				return null;
+			k += 2;
+			StringBuilder sb = new StringBuilder(st.substring(0, t.get(add).start()) + "SET GENERATED " + when);
+			if (k < t.size() && t.get(k).isPunct("(")) {
+				int close = k;
+				for (int depth = 0; close < t.size(); close++)
+					if (t.get(close).isPunct("("))
+						depth++;
+					else if (t.get(close).isPunct(")") && --depth == 0)
+						break;
+				int start = k + 1;
+				for (int j = k + 1; j <= close; j++) {
+					boolean boundary = j == close || (j > start && t.get(j).isIdent()
+							&& SEQUENCE_OPTION_WORDS.contains(t.get(j).text().toUpperCase(Locale.ROOT))
+							&& !t.get(j - 1).is("NO"));
+					if (!boundary)
+						continue;
+					if (j > start && !t.get(start).is("SEQUENCE"))
+						sb.append("\n    SET ").append(st, t.get(start).start(), t.get(j - 1).end());
+					start = j;
+				}
+			}
+			return sb.append(';').toString();
+		}
+
+		private void create(DumpEntry n) throws DumpException {
 			add(Phase.CREATE, n.position(), "-- Add " + label(n) + "\n" + String.join("\n", n.statements()));
 		}
 
@@ -431,7 +648,7 @@ public final class PgScriptWriter implements ScriptWriter {
 			add(phase, o.position(), "-- Drop " + label(o) + " (removed)\n" + sql);
 		}
 
-		private void changeInPlace(DumpEntry n) {
+		private void changeInPlace(DumpEntry n) throws DumpException {
 			add(Phase.CREATE, n.position(), "-- Change " + label(n) + "\n" + inPlaceSql(n));
 		}
 
@@ -458,16 +675,215 @@ public final class PgScriptWriter implements ScriptWriter {
 			add(Phase.CREATE, n.position(), text.toString());
 		}
 
-		private void manual(DumpEntry o, DumpEntry n, String reason) {
+		private void manual(DumpEntry o, DumpEntry n, String reason) throws DumpException {
 			add(Phase.CREATE, n.position(), "-- MANUAL: " + label(n) + " changed: " + reason + ".\n"
 					+ commented("Old definition", o) + "\n" + commented("New definition", n));
+		}
+
+		/**
+		 * Changes a table column by column.  New and changed columns are handled in
+		 * the CREATE section, at the table's place; removed columns are dropped in
+		 * the DESTRUCTIVE section.  On a partition, changes that its parent's change
+		 * already makes (PostgreSQL makes them on the partitions too) are left out.
+		 */
+		private void changeTable(DumpEntry o, DumpEntry n, TableDiff d) throws DumpException {
+			QName name = new QName(n.schema(), n.name());
+			String table = name.sql();
+			QName parent = partitionParents.get(name);
+			TableDiff parentDiff = parent == null ? null : tableDiffs.get(parent);
+			List<String> body = new ArrayList<>();
+			if (parent == null)
+				for (ColumnDef c : d.added())
+					body.add(addColumn(name, c, d));
+			for (ColumnChange cc : d.changed()) {
+				ColumnDef oc = cc.oldColumn();
+				ColumnDef nc = cc.newColumn();
+				if (parent != null && (changesColumn(parentDiff, nc.name()) || !Sql.same(oc.type(), nc.type())
+						|| !Sql.same(oc.collation(), nc.collation()) || !Sql.same(oc.generated(), nc.generated())))
+					continue;
+				body.addAll(changeColumn(table, oc, nc));
+			}
+			if (d.optionsChanged())
+				body.add("-- MANUAL: the options of " + label(n) + " changed (such as UNLOGGED, INHERITS, PARTITION BY"
+						+ " or WITH); change them by hand.\n" + commented("Old definition", o) + "\n"
+						+ commented("New definition", n));
+			Set<String> addedSlots = new HashSet<>();
+			for (Sql x : d.extrasAdded()) {
+				body.add(x.text());
+				addedSlots.add(slot(x));
+			}
+			Set<String> droppedNames = new HashSet<>();
+			for (ColumnDef c : d.dropped())
+				droppedNames.add(c.name());
+			for (Sql x : d.extrasRemoved()) {
+				String column = PgSql.alteredColumn(x.text(), n.schema());
+				if (addedSlots.contains(slot(x)) || (column != null && droppedNames.contains(column)))
+					continue;
+				body.add("-- MANUAL: the old dump has this statement and the new one does not; undo it by hand:\n"
+						+ commentOut(x.text()));
+			}
+			if (!body.isEmpty())
+				add(Phase.CREATE, n.position(), "-- Change " + label(n) + "\n" + String.join("\n", body));
+			if (parent == null)
+				for (ColumnDef c : d.dropped())
+					add(Phase.DESTRUCTIVE, o.position(), "-- Drop COLUMN " + PgSql.quoteIdent(c.name()) + " from "
+							+ label(o) + " (removed)\nALTER TABLE IF EXISTS " + table + " DROP COLUMN IF EXISTS "
+							+ PgSql.quoteIdent(c.name()) + ";");
+		}
+
+		private static boolean changesColumn(TableDiff d, String column) {
+			if (d == null)
+				return false;
+			for (ColumnDef c : d.added())
+				if (c.name().equals(column))
+					return true;
+			for (ColumnChange c : d.changed())
+				if (c.newColumn().name().equals(column))
+					return true;
+			return false;
+		}
+
+		/** For an extra table statement, what it sets: its text up to the word after SET. */
+		private static String slot(Sql x) {
+			String[] words = x.normalized().split(" ");
+			for (int k = 0; k + 1 < words.length; k++)
+				if (words[k].equalsIgnoreCase("SET"))
+					return String.join(" ", Arrays.copyOf(words, k + 2));
+			return x.normalized();
+		}
+
+		private String addColumn(QName name, ColumnDef c, TableDiff d) throws DumpException {
+			String table = name.sql();
+			String col = PgSql.quoteIdent(c.name());
+			StringBuilder sb = new StringBuilder();
+			ColumnExtra extra = columnExtras.get(columnKey(name, c.name()));
+			if (extra != null)
+				for (DumpEntry s : extra.before())
+					sb.append("-- Add ").append(label(s)).append(", which the new column ").append(col)
+							.append(" uses\n").append(String.join("\n", s.statements())).append('\n');
+			// A renamed column keeps its definition.
+			List<String> renamed = new ArrayList<>();
+			for (ColumnDef x : d.dropped())
+				if (!x.differsFrom(c))
+					renamed.add(PgSql.quoteIdent(x.name()));
+			if (!renamed.isEmpty())
+				sb.append("-- NOTE: if ").append(col).append(" is a renamed ").append(String.join(" or ", renamed))
+						.append(", replace this statement with\n--     ALTER TABLE ").append(table)
+						.append(" RENAME COLUMN ").append(renamed.get(0)).append(" TO ").append(col)
+						.append(";\n-- and remove the DROP COLUMN of the old name in the DESTRUCTIVE section.\n");
+			if (c.notNull() != null && c.defaultValue() == null && c.generated() == null && extra == null)
+				sb.append("-- WARNING: ").append(col)
+						.append(" is NOT NULL and has no default, so adding it fails if the table has rows.\n");
+			sb.append("ALTER TABLE ").append(table).append(" ADD COLUMN ").append(col).append(' ')
+					.append(c.definition().text()).append(extra == null ? "" : extra.clause()).append(';');
+			return sb.toString();
+		}
+
+		/** The statements that change one column, with WARNING and MANUAL comments. */
+		private static List<String> changeColumn(String table, ColumnDef oc, ColumnDef nc) throws DumpException {
+			List<String> out = new ArrayList<>();
+			String col = PgSql.quoteIdent(nc.name());
+			String alter = "ALTER TABLE " + table + " ALTER COLUMN " + col;
+			Sql og = oc.generated();
+			Sql ng = nc.generated();
+			if (!Sql.same(og, ng)) {
+				if (og != null && ng != null && isStored(og) == isStored(ng)) {
+					out.add("-- NOTE: SET EXPRESSION needs PostgreSQL 17 or later.");
+					out.add(alter + " SET EXPRESSION AS " + PgSql.clause(ng.text(), "AS", true)
+							.replaceFirst("\\s*(STORED|VIRTUAL)$", "") + ";");
+				} else if (og != null && ng == null && isStored(og)) {
+					out.add(alter + " DROP EXPRESSION;");
+				} else {
+					out.add("-- WARNING: " + col + " changes between a generated and an ordinary column, so it is"
+							+ " dropped and added again.\n-- Its data is lost, and indexes, views and constraints"
+							+ " that use it must be created again by hand.");
+					out.add("ALTER TABLE " + table + " DROP COLUMN " + col + ";");
+					out.add("ALTER TABLE " + table + " ADD COLUMN " + col + " " + nc.definition().text() + ";");
+					return out;
+				}
+			}
+			boolean defaultChanged = !Sql.same(oc.defaultValue(), nc.defaultValue());
+			boolean defaultDropped = false;
+			boolean typeChanged = !Sql.same(oc.type(), nc.type());
+			boolean collationChanged = !Sql.same(oc.collation(), nc.collation());
+			if (typeChanged || collationChanged) {
+				if (defaultChanged && oc.defaultValue() != null) {
+					out.add(alter + " DROP DEFAULT;");
+					defaultDropped = true;
+				}
+				String sql = alter + " TYPE " + nc.type().text();
+				if (nc.collation() != null)
+					sql += " COLLATE " + nc.collation().text();
+				else if (collationChanged)
+					sql += " COLLATE pg_catalog.\"default\"";
+				if (typeChanged) {
+					sql += " USING " + col + "::" + nc.type().text();
+					out.add("-- WARNING: " + col + " changes type from " + oc.type().text() + " to "
+							+ nc.type().text() + ".\n-- This can rewrite the table, and fails if a value does not"
+							+ " convert or if a view or rule uses the column.");
+				}
+				out.add(sql + ";");
+			}
+			if (defaultChanged) {
+				if (nc.defaultValue() != null)
+					out.add(alter + " SET DEFAULT " + nc.defaultValue().text() + ";");
+				else if (!defaultDropped)
+					out.add(alter + " DROP DEFAULT;");
+			}
+			if (!Sql.same(oc.notNull(), nc.notNull())) {
+				if (oc.notNull() != null)
+					out.add(alter + " DROP NOT NULL;");
+				if (nc.notNull() != null) {
+					if (oc.notNull() == null)
+						out.add("-- WARNING: setting NOT NULL on " + col + " fails if the column has NULL values.");
+					out.add(notNullSql(table, alter, col, nc.notNull()));
+				}
+			}
+			if (!Sql.same(oc.other(), nc.other()))
+				out.add("-- MANUAL: " + col + " changed from \"" + text(oc.other()) + "\" to \"" + text(nc.other())
+						+ "\"; change it by hand.");
+			return out;
+		}
+
+		private static boolean isStored(Sql generated) {
+			return generated.normalized().toUpperCase(Locale.ROOT).endsWith(" STORED");
+		}
+
+		private static String text(Sql s) {
+			return s == null ? "" : s.text();
+		}
+
+		/**
+		 * The statement that gives a column its not-null clause: SET NOT NULL for
+		 * a plain NOT NULL, and ADD [CONSTRAINT name] NOT NULL column [NO INHERIT]
+		 * for a named or NO INHERIT one (PostgreSQL 18).
+		 */
+		private static String notNullSql(String table, String alter, String col, Sql notNull) throws DumpException {
+			if (notNull.normalized().equalsIgnoreCase("NOT NULL"))
+				return alter + " SET NOT NULL;";
+			List<Token> t = PgLexer.tokens(notNull.text());
+			int nul = 0;
+			while (nul < t.size() && !t.get(nul).is("NULL"))
+				nul++;
+			int cut = nul < t.size() ? t.get(nul).end() : notNull.text().length();
+			return "ALTER TABLE " + table + " ADD " + notNull.text().substring(0, cut) + " " + col
+					+ notNull.text().substring(cut) + ";";
+		}
+
+		private static String commentOut(String sql) {
+			StringBuilder sb = new StringBuilder();
+			for (String line : sql.split("\n", -1)) {
+				if (sb.length() > 0)
+					sb.append('\n');
+				sb.append("--     ").append(line);
+			}
+			return sb.toString();
 		}
 
 		private static String commented(String title, DumpEntry e) {
 			StringBuilder sb = new StringBuilder("-- " + title + ":");
 			for (String st : e.statements())
-				for (String line : st.split("\n", -1))
-					sb.append("\n--     ").append(line);
+				sb.append('\n').append(commentOut(st));
 			return sb.toString();
 		}
 
@@ -511,15 +927,15 @@ public final class PgScriptWriter implements ScriptWriter {
 		 * "INDEX public.author_idx", "CONSTRAINT book_pkey on public.book" or
 		 * "COMMENT on COLUMN book.title in schema public".
 		 */
-		private static String label(DumpEntry e) {
+		private static String label(DumpEntry e) throws DumpException {
 			String kind = e.kind();
 			String name = e.name();
 			if (ATTACHMENT_KINDS.contains(kind))
 				return kind + " on " + name + (e.schemaless() ? "" : " in schema " + e.schema());
-			int sp = name.indexOf(' ');
-			if (TABLE_PART_KINDS.contains(kind) && sp > 0)
-				return kind + " " + name.substring(sp + 1) + " on "
-						+ (e.schemaless() ? "" : e.schema() + ".") + name.substring(0, sp);
+			String table = tablePart(e);
+			if (table != null)
+				return kind + " " + name.substring(table.length() + 1) + " on "
+						+ (e.schemaless() ? "" : e.schema() + ".") + table;
 			return kind + " " + (e.schemaless() ? name : e.schema() + "." + name);
 		}
 
